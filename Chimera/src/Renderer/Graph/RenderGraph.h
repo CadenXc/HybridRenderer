@@ -22,6 +22,12 @@ struct PhysicalResource
     ResourceState currentState;
     uint32_t firstPass = 0xFFFFFFFF;
     uint32_t lastPass = 0;
+    uint32_t firstLayer = 0xFFFFFFFF;
+    uint32_t lastLayer = 0;
+    bool firstLayerHasRead = false;
+    // INVALID_RESOURCE means this image has a private allocation. A valid
+    // handle identifies the first image owning a shared alias allocation.
+    RGResourceHandle aliasOwner = INVALID_RESOURCE;
 };
 
 struct HistoryResource
@@ -280,6 +286,12 @@ public:
         return m_PassDependencies;
     }
 
+    RGResourceHandle GetAliasOwner(RGResourceHandle handle) const
+    {
+        return handle < m_Resources.size() ? m_Resources[handle].aliasOwner
+                                           : INVALID_RESOURCE;
+    }
+
     uint64_t GetTimingSampleId() const
     {
         return m_TimingSampleId;
@@ -356,6 +368,9 @@ private:
     bool BeginDynamicRendering(VkCommandBuffer cmd,
                                const struct RenderGraphPass& pass);
     void UpdatePersistentResources(VkCommandBuffer cmd);
+    void UpdateResourceLayerLifetimes();
+    void PlanImageAliases();
+    void ValidateImageAliases();
 
 private:
     VulkanContext* m_Context = nullptr;
@@ -365,6 +380,8 @@ private:
     std::unordered_map<std::string, RGResourceHandle> m_ResourceMap;
     std::unordered_map<std::string, HistoryResource> m_HistoryResources;
     std::unordered_map<VkImage, ResourceState> m_PhysicalImageStates;
+    bool m_AliasingInitialized = false;
+    std::vector<bool> m_AliasFirstUsePending;
 
     VkCommandPool m_ComputeCommandPool = VK_NULL_HANDLE;
     VkCommandBuffer m_ComputeCommandBuffer = VK_NULL_HANDLE;

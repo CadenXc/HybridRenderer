@@ -67,8 +67,12 @@ struct GraphImage
     uint32_t width = 0;
     uint32_t height = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageUsageFlags usage = 0;
     bool is_external = false;
+    // Aliased images own their VkImage/View, but the first image in the group
+    // owns the VMA allocation shared by all members.
+    bool owns_allocation = true;
 };
 
 bool RequiresImageMemoryBarrier( const ResourceState& current, const ResourceState& target);

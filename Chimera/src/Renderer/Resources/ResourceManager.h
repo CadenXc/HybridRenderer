@@ -94,7 +94,11 @@ public:
                                 VkFormat format, VkImageUsageFlags usage,
                                 VkImageLayout initialLayout,
                                 VkSampleCountFlagBits samples,
-                                const std::string& name = "");
+                                const std::string& name = "",
+                                bool allowAliasing = false);
+    GraphImage CreateAliasingGraphImage(const GraphImage& owner,
+                                       VkSampleCountFlagBits samples,
+                                       const std::string& name);
     void DestroyGraphImage(GraphImage& image);
 
     static ResourceManager& Get()

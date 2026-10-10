@@ -259,29 +259,6 @@ void RenderGraph::Compile()
     {
         res.firstPass = 0xFFFFFFFF;
         res.lastPass = 0;
-
-        if (res.image.handle == VK_NULL_HANDLE && m_Context != nullptr)
-        {
-            bool isDepth = VulkanUtils::IsDepthFormat(res.desc.format);
-            VkImageUsageFlags finalUsage = res.desc.usage;
-            finalUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                          VK_IMAGE_USAGE_SAMPLED_BIT;
-
-            if (isDepth)
-            {
-                finalUsage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-                finalUsage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-            }
-
-            res.image = ResourceManager::Get().CreateGraphImage(
-                res.desc.width, res.desc.height, res.desc.format, finalUsage,
-                VK_IMAGE_LAYOUT_UNDEFINED, res.desc.samples, res.name);
-
-            res.currentState.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-            res.currentState.access = VK_ACCESS_2_NONE;
-            res.currentState.stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-        }
     }
 
     auto validateImageUsage = [&](const RenderGraphPass& pass,
@@ -318,19 +295,6 @@ void RenderGraph::Compile()
         }
     };
 
-    for (const auto& pass : m_PassStack)
-    {
-        for (const auto& input : pass.inputs)
-        {
-            validateImageUsage(pass, input);
-        }
-
-        for (const auto& output : pass.outputs)
-        {
-            validateImageUsage(pass, output);
-        }
-    }
-
     for (uint32_t i = 0; i < (uint32_t)m_PassStack.size(); ++i)
     {
         auto& pass = m_PassStack[i];
@@ -357,6 +321,284 @@ void RenderGraph::Compile()
     }
 
     BuildDependencyGraph();
+    UpdateResourceLayerLifetimes();
+
+    if (m_AliasingInitialized)
+        ValidateImageAliases();
+    else if (!m_Context)
+    {
+        // Compile-only tests have no physical images, so each Compile can
+        // recompute the plan from scratch.
+        for (auto& res : m_Resources) res.aliasOwner = INVALID_RESOURCE;
+    }
+    // A scene may arrive after an initially empty frame. Plan newly declared
+    // images even when the graph already owns older physical resources.
+    PlanImageAliases();
+
+    if (m_Context != nullptr)
+    {
+        auto createImage = [&](PhysicalResource& res, bool allowAliasing)
+        {
+            bool isDepth = VulkanUtils::IsDepthFormat(res.desc.format);
+            VkImageUsageFlags finalUsage = res.desc.usage |
+                                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                           VK_IMAGE_USAGE_SAMPLED_BIT;
+            if (isDepth)
+            {
+                finalUsage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                finalUsage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            }
+            res.image = ResourceManager::Get().CreateGraphImage(
+                res.desc.width, res.desc.height, res.desc.format, finalUsage,
+                VK_IMAGE_LAYOUT_UNDEFINED, res.desc.samples, res.name,
+                allowAliasing);
+            res.currentState = {};
+        };
+
+        // Owners must exist before vmaCreateAliasingImage binds the children.
+        for (RGResourceHandle h = 0; h < m_Resources.size(); ++h)
+        {
+            auto& res = m_Resources[h];
+            if (res.image.handle == VK_NULL_HANDLE &&
+                (res.aliasOwner == INVALID_RESOURCE || res.aliasOwner == h))
+                createImage(res, res.aliasOwner == h);
+        }
+        for (RGResourceHandle h = 0; h < m_Resources.size(); ++h)
+        {
+            auto& res = m_Resources[h];
+            if (res.image.handle == VK_NULL_HANDLE &&
+                res.aliasOwner != INVALID_RESOURCE && res.aliasOwner != h)
+            {
+                const auto& owner = m_Resources[res.aliasOwner];
+                res.image = ResourceManager::Get().CreateAliasingGraphImage(
+                    owner.image, res.desc.samples, res.name);
+                res.currentState = {};
+            }
+        }
+        m_AliasingInitialized = true;
+    }
+
+    for (const auto& pass : m_PassStack)
+    {
+        for (const auto& input : pass.inputs)
+            validateImageUsage(pass, input);
+        for (const auto& output : pass.outputs)
+            validateImageUsage(pass, output);
+    }
+}
+
+void RenderGraph::UpdateResourceLayerLifetimes()
+{
+    for (auto& res : m_Resources)
+    {
+        res.firstLayer = 0xFFFFFFFF;
+        res.lastLayer = 0;
+        res.firstLayerHasRead = false;
+    }
+
+    for (uint32_t layer = 0; layer < m_ParallelLayers.size(); ++layer)
+    {
+        for (uint32_t passIndex : m_ParallelLayers[layer])
+        {
+            const auto& pass = m_PassStack[passIndex];
+            for (const auto& input : pass.inputs)
+            {
+                if (input.handle == INVALID_RESOURCE) continue;
+                auto& res = m_Resources[input.handle];
+                if (res.firstLayer == 0xFFFFFFFF)
+                    res.firstLayer = layer;
+                if (res.firstLayer == layer)
+                    res.firstLayerHasRead = true;
+                res.lastLayer = layer;
+            }
+            for (const auto& output : pass.outputs)
+            {
+                auto& res = m_Resources[output.handle];
+                if (res.firstLayer == 0xFFFFFFFF)
+                    res.firstLayer = layer;
+                res.lastLayer = layer;
+            }
+        }
+    }
+}
+
+void RenderGraph::PlanImageAliases()
+{
+    struct Group
+    {
+        RGResourceHandle owner;
+        uint32_t lastLayer;
+        std::vector<RGResourceHandle> members;
+    };
+
+    std::vector<RGResourceHandle> candidates;
+    constexpr RGResourceFlags excludedFlags =
+        (RGResourceFlags)RGResourceFlagBits::Persistent |
+        (RGResourceFlags)RGResourceFlagBits::External;
+
+    for (RGResourceHandle h = 0; h < m_Resources.size(); ++h)
+    {
+        const auto& res = m_Resources[h];
+        if (res.image.handle == VK_NULL_HANDLE &&
+            res.firstLayer != 0xFFFFFFFF && !res.firstLayerHasRead &&
+            res.historyName.empty() && (res.desc.flags & excludedFlags) == 0 &&
+            !VulkanUtils::IsDepthFormat(res.desc.format))
+            candidates.push_back(h);
+    }
+    std::sort(candidates.begin(), candidates.end(), [&](auto left, auto right)
+    {
+        const auto& a = m_Resources[left];
+        const auto& b = m_Resources[right];
+        return a.firstLayer == b.firstLayer ? left < right
+                                           : a.firstLayer < b.firstLayer;
+    });
+
+    std::vector<Group> groups;
+    for (RGResourceHandle h : candidates)
+    {
+        auto& res = m_Resources[h];
+        Group* selected = nullptr;
+        for (auto& group : groups)
+        {
+            const auto& owner = m_Resources[group.owner];
+            const auto& a = owner.desc;
+            const auto& b = res.desc;
+            if (group.lastLayer < res.firstLayer &&
+                a.width == b.width && a.height == b.height &&
+                a.format == b.format && a.samples == b.samples &&
+                a.usage == b.usage)
+            {
+                selected = &group;
+                break;
+            }
+        }
+        if (selected)
+        {
+            selected->lastLayer = res.lastLayer;
+            selected->members.push_back(h);
+        }
+        else
+            groups.push_back({h, res.lastLayer, {h}});
+    }
+
+    uint32_t savedAllocations = 0;
+    for (const auto& group : groups)
+    {
+        if (group.members.size() < 2) continue;
+        for (RGResourceHandle h : group.members)
+            m_Resources[h].aliasOwner = group.owner;
+        savedAllocations +=
+            static_cast<uint32_t>(group.members.size() - 1);
+    }
+    if (savedAllocations > 0 && m_Context)
+        CH_CORE_INFO("RenderGraph: {} transient image allocations aliased",
+                     savedAllocations);
+}
+
+void RenderGraph::ValidateImageAliases()
+{
+    std::unordered_map<RGResourceHandle, std::vector<RGResourceHandle>> groups;
+    for (RGResourceHandle h = 0; h < m_Resources.size(); ++h)
+    {
+        if (m_Resources[h].aliasOwner != INVALID_RESOURCE)
+            groups[m_Resources[h].aliasOwner].push_back(h);
+    }
+
+    bool waitedForIdle = false;
+    for (auto& [ownerHandle, members] : groups)
+    {
+        const auto& ownerDesc = m_Resources[ownerHandle].desc;
+        bool compatible = true;
+        std::vector<RGResourceHandle> active;
+        for (RGResourceHandle h : members)
+        {
+            const auto& res = m_Resources[h];
+            const auto& desc = res.desc;
+            VkImageUsageFlags physicalUsage =
+                desc.usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            if (VulkanUtils::IsDepthFormat(desc.format))
+            {
+                physicalUsage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                physicalUsage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            }
+            if (!res.historyName.empty() || res.firstLayerHasRead ||
+                (desc.flags & ((RGResourceFlags)RGResourceFlagBits::External |
+                               (RGResourceFlags)RGResourceFlagBits::Persistent)) != 0 ||
+                desc.width != ownerDesc.width ||
+                desc.height != ownerDesc.height ||
+                desc.format != ownerDesc.format ||
+                desc.samples != ownerDesc.samples ||
+                desc.usage != ownerDesc.usage ||
+                desc.width != res.image.width ||
+                desc.height != res.image.height ||
+                desc.format != res.image.format ||
+                desc.samples != res.image.samples ||
+                physicalUsage != res.image.usage)
+                compatible = false;
+            if (res.firstLayer != 0xFFFFFFFF) active.push_back(h);
+        }
+        std::sort(active.begin(), active.end(), [&](auto left, auto right)
+        {
+            return m_Resources[left].firstLayer <
+                   m_Resources[right].firstLayer;
+        });
+        for (size_t i = 1; i < active.size(); ++i)
+        {
+            if (m_Resources[active[i - 1]].lastLayer >=
+                m_Resources[active[i]].firstLayer)
+                compatible = false;
+        }
+
+        if (compatible)
+        {
+            for (RGResourceHandle h : members)
+                m_Resources[h].currentState = {};
+            continue;
+        }
+
+        // A runtime graph change may lengthen a resource lifetime. Do not
+        // keep overlapping images bound to the same memory in that case.
+        if (m_Context && !waitedForIdle)
+        {
+            VK_CHECK(vkDeviceWaitIdle(m_Context->GetDevice()));
+            waitedForIdle = true;
+        }
+        // Release all child images before the allocation-owning image. Then
+        // rebuild this entire group with independent allocations so even a
+        // changed owner description cannot leave an incompatible VkImage.
+        for (RGResourceHandle h : members)
+            if (h != ownerHandle && !m_Resources[h].image.is_external)
+                ResourceManager::Get().DestroyGraphImage(m_Resources[h].image);
+        if (!m_Resources[ownerHandle].image.is_external)
+            ResourceManager::Get().DestroyGraphImage(
+                m_Resources[ownerHandle].image);
+        for (RGResourceHandle h : members)
+        {
+            auto& res = m_Resources[h];
+            if (!res.image.is_external)
+            {
+                const bool isDepth = VulkanUtils::IsDepthFormat(res.desc.format);
+                VkImageUsageFlags usage = res.desc.usage |
+                                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                          VK_IMAGE_USAGE_SAMPLED_BIT;
+                if (isDepth)
+                {
+                    usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                    usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                }
+                res.image = ResourceManager::Get().CreateGraphImage(
+                    res.desc.width, res.desc.height, res.desc.format, usage,
+                    VK_IMAGE_LAYOUT_UNDEFINED, res.desc.samples, res.name);
+            }
+            res.aliasOwner = INVALID_RESOURCE;
+            res.currentState = {};
+        }
+        m_AliasAccessStates.erase(ownerHandle);
+        CH_CORE_WARN("RenderGraph: disabled an alias group after graph change");
+    }
 }
 
 std::vector<std::vector<uint32_t>> RenderGraph::BuildExecutionLayers(
@@ -530,6 +772,44 @@ void RenderGraph::BuildBarriers(VkCommandBuffer cmd, RenderGraphPass& pass,
             bool isDepth = VulkanUtils::IsDepthFormat(res.desc.format);
             ResourceState target = GetStateFromUsage(req.usage, isDepth);
 
+            if (req.handle < m_AliasFirstUsePending.size() &&
+                m_AliasFirstUsePending[req.handle])
+            {
+                // Different VkImages share one allocation. A layout transition
+                // alone cannot order access to the shared allocation. Use the
+                // stages/accesses accumulated by the previous alias.
+                auto& aliasState = m_AliasAccessStates[res.aliasOwner];
+                if (aliasState.valid)
+                {
+                    VkMemoryBarrier2 memoryBarrier{
+                        VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                    memoryBarrier.srcStageMask = aliasState.stages;
+                    memoryBarrier.srcAccessMask = aliasState.access;
+                    memoryBarrier.dstStageMask = target.stage;
+                    memoryBarrier.dstAccessMask = target.access;
+                    VkDependencyInfo aliasDependency{
+                        VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    aliasDependency.memoryBarrierCount = 1;
+                    aliasDependency.pMemoryBarriers = &memoryBarrier;
+                    vkCmdPipelineBarrier2(cmd, &aliasDependency);
+                }
+
+                aliasState.activeResource = req.handle;
+                aliasState.stages = target.stage;
+                aliasState.access = target.access;
+                aliasState.valid = true;
+                m_AliasFirstUsePending[req.handle] = false;
+            }
+            else if (res.aliasOwner != INVALID_RESOURCE)
+            {
+                auto& aliasState = m_AliasAccessStates[res.aliasOwner];
+                if (aliasState.activeResource == req.handle)
+                {
+                    aliasState.stages |= target.stage;
+                    aliasState.access |= target.access;
+                }
+            }
+
             if (RequiresImageMemoryBarrier(res.currentState, target))
             {
                 VkImageMemoryBarrier2 b{
@@ -673,6 +953,15 @@ VkSemaphore RenderGraph::Execute(VkCommandBuffer cmd)
     m_LastPassNames.clear();
     for (const auto& pass : m_PassStack) m_LastPassNames.push_back(pass.name);
 
+    m_AliasFirstUsePending.assign(m_Resources.size(), false);
+    for (RGResourceHandle h = 0; h < m_Resources.size(); ++h)
+    {
+        m_AliasFirstUsePending[h] =
+            m_Resources[h].aliasOwner != INVALID_RESOURCE;
+        if (m_AliasFirstUsePending[h])
+            m_Resources[h].currentState = {};
+    }
+
     for (const auto& layer : m_ParallelLayers)
     {
         for (uint32_t passIdx : layer)
@@ -749,10 +1038,11 @@ void RenderGraph::DestroyResources(bool all)
         }
     };
 
+    // Destroy alias-child VkImages before freeing their owner's allocation.
     for (auto& res : m_Resources)
-    {
-        FreeGraphImageLocal(res.image);
-    }
+        if (!res.image.owns_allocation) FreeGraphImageLocal(res.image);
+    for (auto& res : m_Resources)
+        if (res.image.owns_allocation) FreeGraphImageLocal(res.image);
 
     if (all)
     {
@@ -770,6 +1060,7 @@ void RenderGraph::DestroyResources(bool all)
 
         m_Resources.clear();
         m_ResourceMap.clear();
+        m_AliasAccessStates.clear();
     }
 }
 
@@ -1011,7 +1302,8 @@ ResourceHandleProxy RenderGraph::PassBuilder::WriteTransfer(
 ResourceHandleProxy& ResourceHandleProxy::Format(VkFormat f)
 {
     graph.m_Resources[handle].desc.format = f;
-    graph.m_Resources[handle].image.format = f;
+    if (graph.m_Resources[handle].image.handle == VK_NULL_HANDLE)
+        graph.m_Resources[handle].image.format = f;
 
     bool isDepth = VulkanUtils::IsDepthFormat(f);
     for (auto& out : pass.outputs)
@@ -1061,6 +1353,8 @@ ResourceHandleProxy& ResourceHandleProxy::ClearDepthStencil(float d, uint32_t s)
 
 ResourceHandleProxy& ResourceHandleProxy::Persistent()
 {
+    graph.m_Resources[handle].desc.flags |=
+        (RGResourceFlags)RGResourceFlagBits::Persistent;
     return *this;
 }
 
@@ -1084,6 +1378,9 @@ void RenderGraph::SetExternalResource(const std::string& name, VkImage image,
     }
 
     auto& res = m_Resources[handle];
+    if (res.aliasOwner != INVALID_RESOURCE)
+        throw std::logic_error(
+            "An aliased graph image cannot become an external resource");
     res.name = name;
     res.desc = desc;
     res.desc.flags |= (RGResourceFlags)RGResourceFlagBits::External;
@@ -1094,6 +1391,7 @@ void RenderGraph::SetExternalResource(const std::string& name, VkImage image,
     res.image.width = desc.width;
     res.image.height = desc.height;
     res.image.format = desc.format;
+    res.image.samples = desc.samples;
     res.image.usage = desc.usage;
 
     res.currentState = initialState;
@@ -1410,6 +1708,9 @@ void RenderGraph::UpdatePersistentResources(VkCommandBuffer cmd)
     for (auto& res : m_Resources)
     {
         if (res.image.handle == VK_NULL_HANDLE) continue;
+        // Transient aliases have no content to preserve after this frame.
+        // Touching one here could race another image in the same allocation.
+        if (res.aliasOwner != INVALID_RESOURCE) continue;
         bool isDepth = VulkanUtils::IsDepthFormat(res.desc.format);
         VkImageAspectFlags aspectMask =
             isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;

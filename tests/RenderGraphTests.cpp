@@ -310,6 +310,92 @@ struct EmptyPassData
 {
 };
 
+void TestTransientImageAliasingUsesExecutionLayers()
+{
+    Chimera::RenderGraph graph(1280, 720);
+    auto execute = [](const EmptyPassData&, Chimera::RenderGraphRegistry&,
+                      VkCommandBuffer) {};
+
+    graph.AddPassRaw<EmptyPassData>(
+        "ProduceA",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        { builder.WriteStorage("AliasA"); }, execute);
+    graph.AddPassRaw<EmptyPassData>(
+        "ConsumeA",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        {
+            builder.ReadCompute("AliasA");
+            builder.WriteStorage("Gate", VK_FORMAT_R16G16B16A16_SFLOAT);
+        }, execute);
+    graph.AddPassRaw<EmptyPassData>(
+        "ProduceB",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        {
+            builder.ReadCompute("Gate");
+            builder.WriteStorage("AliasB");
+        }, execute);
+    graph.AddPassRaw<EmptyPassData>(
+        "ConsumeB",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        { builder.ReadCompute("AliasB"); }, execute);
+
+    graph.Compile();
+    const auto a = graph.GetResourceHandle("AliasA");
+    const auto b = graph.GetResourceHandle("AliasB");
+    Require(graph.GetAliasOwner(a) == a && graph.GetAliasOwner(b) == a,
+            "equal transient images with disjoint execution layers should alias");
+
+    graph.Reset();
+    graph.AddPassRaw<EmptyPassData>(
+        "NowOverlapping",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        {
+            builder.WriteStorage("AliasA");
+            builder.WriteStorage("AliasB");
+        }, execute);
+    graph.Compile();
+    Require(graph.GetAliasOwner(a) == Chimera::INVALID_RESOURCE &&
+                graph.GetAliasOwner(b) == Chimera::INVALID_RESOURCE,
+            "a recompiled graph must discard an unsafe alias plan");
+}
+
+void TestOverlappingOrPersistentImagesDoNotAlias()
+{
+    auto execute = [](const EmptyPassData&, Chimera::RenderGraphRegistry&,
+                      VkCommandBuffer) {};
+    Chimera::RenderGraph overlapping(1280, 720);
+    overlapping.AddPassRaw<EmptyPassData>(
+        "ParallelWriters",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        {
+            builder.WriteStorage("OverlapA");
+            builder.WriteStorage("OverlapB");
+        }, execute);
+    overlapping.Compile();
+    Require(overlapping.GetAliasOwner(overlapping.GetResourceHandle("OverlapA")) ==
+                Chimera::INVALID_RESOURCE &&
+                overlapping.GetAliasOwner(overlapping.GetResourceHandle("OverlapB")) ==
+                    Chimera::INVALID_RESOURCE,
+            "images used in the same execution layer must not alias");
+
+    Chimera::RenderGraph persistent(1280, 720);
+    persistent.AddPassRaw<EmptyPassData>(
+        "PersistentWriter",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        { builder.WriteStorage("PersistentA").Persistent(); }, execute);
+    persistent.AddPassRaw<EmptyPassData>(
+        "HistoryWriter",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        { builder.WriteStorage("HistoryB").SaveAsHistory("HistoryB"); },
+        execute);
+    persistent.Compile();
+    Require(persistent.GetAliasOwner(persistent.GetResourceHandle("PersistentA")) ==
+                Chimera::INVALID_RESOURCE &&
+                persistent.GetAliasOwner(persistent.GetResourceHandle("HistoryB")) ==
+                    Chimera::INVALID_RESOURCE,
+            "persistent and history images must keep private allocations");
+}
+
 void TestInvalidReadIsRejected()
 {
     Chimera::RenderGraph graph(1280, 720);
@@ -1481,6 +1567,12 @@ int main()
 
         TestInvalidReadIsRejected();
         std::cout << "[PASS] invalid resource read is rejected\n";
+
+        TestTransientImageAliasingUsesExecutionLayers();
+        std::cout << "[PASS] disjoint transient images share an allocation\n";
+
+        TestOverlappingOrPersistentImagesDoNotAlias();
+        std::cout << "[PASS] overlapping and persistent images do not alias\n";
 
         TestMixedDescriptorBindingsAreRejected();
         std::cout << "[PASS] mixed descriptor contracts are rejected\n";

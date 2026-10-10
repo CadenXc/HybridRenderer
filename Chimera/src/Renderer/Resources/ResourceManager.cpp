@@ -582,12 +582,14 @@ GraphImage ResourceManager::CreateGraphImage(uint32_t w, uint32_t h, VkFormat f,
                                              VkImageUsageFlags u,
                                              VkImageLayout iL,
                                              VkSampleCountFlagBits s,
-                                             const std::string& name)
+                                             const std::string& name,
+                                             bool allowAliasing)
 {
     GraphImage i{};
     i.width = w;
     i.height = h;
     i.format = f;
+    i.samples = s;
     bool isDepth = VulkanUtils::IsDepthFormat(f);
     VkImageUsageFlags finalUsage = u | VK_IMAGE_USAGE_SAMPLED_BIT |
                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -595,7 +597,7 @@ GraphImage ResourceManager::CreateGraphImage(uint32_t w, uint32_t h, VkFormat f,
     i.usage = finalUsage;
     VkImageCreateInfo iI{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                          nullptr,
-                         0,
+                         allowAliasing ? VK_IMAGE_CREATE_ALIAS_BIT : 0u,
                          VK_IMAGE_TYPE_2D,
                          f,
                          {w, h, 1},
@@ -608,7 +610,9 @@ GraphImage ResourceManager::CreateGraphImage(uint32_t w, uint32_t h, VkFormat f,
                          0,
                          nullptr,
                          VK_IMAGE_LAYOUT_UNDEFINED};
-    VmaAllocationCreateInfo vA{0, VMA_MEMORY_USAGE_GPU_ONLY};
+    VmaAllocationCreateInfo vA{
+        allowAliasing ? VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT : 0u,
+        VMA_MEMORY_USAGE_GPU_ONLY};
     VK_CHECK(vmaCreateImage(m_Context->GetAllocator(), &iI, &vA, &i.handle,
                             &i.allocation, nullptr));
     if (!name.empty())
@@ -650,6 +654,84 @@ GraphImage ResourceManager::CreateGraphImage(uint32_t w, uint32_t h, VkFormat f,
     return i;
 }
 
+GraphImage ResourceManager::CreateAliasingGraphImage(
+    const GraphImage& owner, VkSampleCountFlagBits samples,
+    const std::string& name)
+{
+    if (owner.handle == VK_NULL_HANDLE || owner.allocation == nullptr ||
+        owner.is_external || !owner.owns_allocation ||
+        owner.samples != samples)
+    {
+        throw std::logic_error("Graph image alias has no owned allocation");
+    }
+
+    GraphImage image{};
+    image.width = owner.width;
+    image.height = owner.height;
+    image.format = owner.format;
+    image.samples = samples;
+    image.usage = owner.usage;
+    image.allocation = owner.allocation;
+    image.owns_allocation = false;
+    const bool isDepth = VulkanUtils::IsDepthFormat(image.format);
+
+    VkImageCreateInfo createInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                 nullptr,
+                                 VK_IMAGE_CREATE_ALIAS_BIT,
+                                 VK_IMAGE_TYPE_2D,
+                                 image.format,
+                                 {image.width, image.height, 1},
+                                 1,
+                                 1,
+                                 samples,
+                                 VK_IMAGE_TILING_OPTIMAL,
+                                 image.usage,
+                                 VK_SHARING_MODE_EXCLUSIVE,
+                                 0,
+                                 nullptr,
+                                 VK_IMAGE_LAYOUT_UNDEFINED};
+    VK_CHECK(vmaCreateAliasingImage(m_Context->GetAllocator(), owner.allocation,
+                                    &createInfo, &image.handle));
+    if (!name.empty())
+        m_Context->SetDebugName((uint64_t)image.handle, VK_OBJECT_TYPE_IMAGE,
+                                name.c_str());
+
+    VkImageViewCreateInfo viewInfo{
+        VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        nullptr,
+        0,
+        image.handle,
+        VK_IMAGE_VIEW_TYPE_2D,
+        image.format,
+        {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
+        {(VkImageAspectFlags)(isDepth ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                      : VK_IMAGE_ASPECT_COLOR_BIT),
+         0, 1, 0, 1}};
+    VkResult result = vkCreateImageView(m_Context->GetDevice(), &viewInfo,
+                                        nullptr, &image.view);
+    if (result != VK_SUCCESS)
+    {
+        DestroyGraphImage(image);
+        VK_CHECK(result);
+    }
+    if (isDepth)
+    {
+        viewInfo.components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                               VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE};
+        result = vkCreateImageView(m_Context->GetDevice(), &viewInfo, nullptr,
+                                   &image.debug_view);
+        if (result != VK_SUCCESS)
+        {
+            DestroyGraphImage(image);
+            VK_CHECK(result);
+        }
+    }
+    else
+        image.debug_view = image.view;
+    return image;
+}
+
 void ResourceManager::DestroyGraphImage(GraphImage& i)
 {
     if (i.handle == VK_NULL_HANDLE) return;
@@ -660,11 +742,13 @@ void ResourceManager::DestroyGraphImage(GraphImage& i)
     for (auto v : uniqueViews) vkDestroyImageView(device, v, nullptr);
     i.view = VK_NULL_HANDLE;
     i.debug_view = VK_NULL_HANDLE;
-    if (i.allocation != nullptr)
+    if (i.owns_allocation && i.allocation != nullptr)
     {
         vmaDestroyImage(m_Context->GetAllocator(), i.handle, i.allocation);
-        i.allocation = nullptr;
     }
+    else
+        vkDestroyImage(device, i.handle, nullptr);
+    i.allocation = nullptr;
     i.handle = VK_NULL_HANDLE;
 }
 
