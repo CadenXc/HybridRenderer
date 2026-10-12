@@ -85,6 +85,11 @@ public:
     void Close(int exitCode = 0);
     int GetExitCode() const { return m_ExitCode; }
     void SwitchRenderPath(RenderPathType type);
+    void SetImageAliasingEnabled(bool enabled);
+    bool IsImageAliasingEnabled() const
+    {
+        return m_EnableImageAliasing;
+    }
 
     ApplicationSpecification& GetSpecification()
     {
@@ -215,6 +220,7 @@ private:
     float m_LastFrameTime = 0.0f;
     uint32_t m_TotalFrameCount = 0;
     float m_DepthScale = 1.0f;
+    bool m_EnableImageAliasing = true;
 
     int m_BlueNoiseTextureIndex = -1;
 };

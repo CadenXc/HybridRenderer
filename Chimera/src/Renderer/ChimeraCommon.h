@@ -59,6 +59,7 @@ struct RenderFrameInfo
     uint32_t frameIndex;
     uint32_t imageIndex;
     VkDescriptorSet globalSet;
+    float cpuFrameTimeMS = 0.0f;
 };
 
 enum class RenderPathType

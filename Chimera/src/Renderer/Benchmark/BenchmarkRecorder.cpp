@@ -53,7 +53,8 @@ void BenchmarkRecorder::Start(uint32_t warmupFrames, uint32_t captureFrames)
     m_Complete = captureFrames == 0;
 }
 
-void BenchmarkRecorder::SubmitFrame(const std::vector<PassTiming>& timings)
+void BenchmarkRecorder::SubmitFrame(const std::vector<PassTiming>& timings,
+                                    float graphGpuMS, float cpuFrameMS)
 {
     if (!m_Running || timings.empty())
     {
@@ -72,12 +73,10 @@ void BenchmarkRecorder::SubmitFrame(const std::vector<PassTiming>& timings)
         frameTotals[timing.name] += timing.durationMS;
     }
 
-    for (const auto& [name, durationMS] : frameTotals)
+    auto appendSample = [](PassTimingStatistics& statistics,
+                           const std::string& name, float durationMS)
     {
-        auto [entry, inserted] = m_Statistics.try_emplace(name);
-        PassTimingStatistics& statistics = entry->second;
-
-        if (inserted)
+        if (statistics.sampleCount == 0)
         {
             statistics.name = name;
             statistics.minMS = durationMS;
@@ -92,7 +91,14 @@ void BenchmarkRecorder::SubmitFrame(const std::vector<PassTiming>& timings)
         ++statistics.sampleCount;
         statistics.totalMS += static_cast<double>(durationMS);
         statistics.samplesMS.push_back(durationMS);
+    };
+
+    for (const auto& [name, durationMS] : frameTotals)
+    {
+        appendSample(m_Statistics[name], name, durationMS);
     }
+    appendSample(m_GraphGpuStatistics, "RenderGraph GPU", graphGpuMS);
+    appendSample(m_CpuFrameStatistics, "CPU frame interval", cpuFrameMS);
 
     ++m_CapturedFrames;
 
@@ -111,5 +117,7 @@ void BenchmarkRecorder::Reset()
     m_Running = false;
     m_Complete = false;
     m_Statistics.clear();
+    m_GraphGpuStatistics = {};
+    m_CpuFrameStatistics = {};
 }
 } // namespace Chimera

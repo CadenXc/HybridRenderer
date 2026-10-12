@@ -39,69 +39,85 @@ void HybridRenderPath::BuildGraph(RenderGraph& graph,
 
     bool useRayTracing = rtSupported && hasTLAS;
 
-    bool svgfActive =
+    const bool wantsShadowAO =
+        (renderFlags & (RenderFlags_ShadowBit | RenderFlags_AOBit)) != 0;
+    const bool wantsReflection =
+        (renderFlags & RenderFlags_ReflectionBit) != 0;
+    const bool wantsGI = (renderFlags & RenderFlags_GIBit) != 0;
+    const bool svgfEnabled =
         useRayTracing && useSVGFMaster && (doTemporal || doSpatial);
+    const bool filterShadowAO = svgfEnabled && wantsShadowAO;
+    const bool filterReflection = svgfEnabled && wantsReflection;
+    const bool filterGI = svgfEnabled && wantsGI;
 
-    if (useRayTracing)
-    {
+    if (useRayTracing && wantsShadowAO)
         graph.AddPass<RTShadowPass>(scene);
-
-        graph.AddPass<RTReflectionPass>(scene);
-        graph.AddPass<RTDiffuseGIPass>(scene);
-    }
     else
-    {
-        AddHybridRayTracingFallbacks(graph);
-    }
+        AddHybridShadowAOFallback(graph);
+
+    if (useRayTracing && wantsReflection)
+        graph.AddPass<RTReflectionPass>(scene);
+    else
+        AddHybridReflectionFallback(graph);
+
+    if (useRayTracing && wantsGI)
+        graph.AddPass<RTDiffuseGIPass>(scene);
+    else
+        AddHybridGIFallback(graph);
 
     // 3. SVGF Denoising Passes (Conditional)
-    if (svgfActive)
+    if (svgfEnabled)
     {
         SVGFPass::Config baseConfig;
         baseConfig.temporalEnabled = doTemporal;
         baseConfig.spatialEnabled = doSpatial;
 
-        // --- [PACKED] Shadow and AO SVGF ---
-        SVGFPass::Config shadowAOConfig = baseConfig;
-        shadowAOConfig.inputName = RS::ShadowAO; // Packed input
-        shadowAOConfig.prefix = "ShadowAO";
-        shadowAOConfig.historyBaseName = "ShadowAOAccum";
-        shadowAOConfig.useAlbedoDemod =
-            false; // No albedo for raw visibility signals
-        graph.AddPass<SVGFPass>(scene, shadowAOConfig);
+        if (filterShadowAO)
+        {
+            // Shadow and AO share one packed visibility signal.
+            SVGFPass::Config shadowAOConfig = baseConfig;
+            shadowAOConfig.inputName = RS::ShadowAO;
+            shadowAOConfig.prefix = "ShadowAO";
+            shadowAOConfig.historyBaseName = "ShadowAOAccum";
+            shadowAOConfig.useAlbedoDemod = false;
+            graph.AddPass<SVGFPass>(scene, shadowAOConfig);
+        }
 
-        // --- Reflection SVGF ---
-        SVGFPass::Config reflConfig = baseConfig;
-        reflConfig.inputName = "ReflectionRaw";
-        reflConfig.prefix = "Refl";
-        reflConfig.historyBaseName = "ReflAccum";
-        // ReflectionRaw is radiance from the ray hit, not receiver-albedo-
-        // modulated illumination. Dividing by the receiver's texture and
-        // multiplying it back after filtering tints the reflection.
-        reflConfig.useAlbedoDemod = false;
-        graph.AddPass<SVGFPass>(scene, reflConfig);
+        if (filterReflection)
+        {
+            SVGFPass::Config reflConfig = baseConfig;
+            reflConfig.inputName = "ReflectionRaw";
+            reflConfig.prefix = "Refl";
+            reflConfig.historyBaseName = "ReflAccum";
+            // ReflectionRaw is incoming radiance, not receiver-albedo-
+            // modulated illumination.
+            reflConfig.useAlbedoDemod = false;
+            graph.AddPass<SVGFPass>(scene, reflConfig);
+        }
 
-        // --- GI SVGF ---
-        SVGFPass::Config giConfig = baseConfig;
-        giConfig.inputName = "GIRaw";
-        giConfig.prefix = "GI";
-        giConfig.historyBaseName = "GIAccum";
-        // GIRaw is incoming radiance. Composition applies the receiver's
-        // albedo once, after denoising, so SVGF must not remodulate it.
-        giConfig.useAlbedoDemod = false;
-        graph.AddPass<SVGFPass>(scene, giConfig);
+        if (filterGI)
+        {
+            SVGFPass::Config giConfig = baseConfig;
+            giConfig.inputName = "GIRaw";
+            giConfig.prefix = "GI";
+            giConfig.historyBaseName = "GIAccum";
+            // GIRaw is incoming radiance. Composition applies receiver
+            // albedo once after denoising.
+            giConfig.useAlbedoDemod = false;
+            graph.AddPass<SVGFPass>(scene, giConfig);
+        }
     }
 
     // 4. Composition Pass
     CompositionPass::Config compConfig;
     compConfig.shadowName =
-        svgfActive ? "ShadowAO_Filtered_Final" : RS::ShadowAO;
-    compConfig.aoName = svgfActive
+        filterShadowAO ? "ShadowAO_Filtered_Final" : RS::ShadowAO;
+    compConfig.aoName = filterShadowAO
                             ? "ShadowAO_Filtered_Final"
                             : RS::ShadowAO; // Uses G channel inside shader
     compConfig.reflectionName =
-        svgfActive ? "Refl_Filtered_Final" : "ReflectionRaw";
-    compConfig.giName = svgfActive ? "GI_Filtered_Final" : "GIRaw";
+        filterReflection ? "Refl_Filtered_Final" : "ReflectionRaw";
+    compConfig.giName = filterGI ? "GI_Filtered_Final" : "GIRaw";
 
     graph.AddPass<CompositionPass>(compConfig);
 

@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <unordered_set>
 #include <set>
-#include <imgui.h>
 
 namespace Chimera
 {
@@ -60,6 +59,66 @@ static bool IsDescriptorUsage(ResourceUsage usage)
         default:
             return false;
     }
+}
+
+static const char* PassKindName(RenderGraphPassKind kind)
+{
+    switch (kind)
+    {
+        case RenderGraphPassKind::Compute: return "compute";
+        case RenderGraphPassKind::RayTracing: return "ray-tracing";
+        case RenderGraphPassKind::Graphics:
+        default: return "graphics";
+    }
+}
+
+static const char* ResourceUsageName(ResourceUsage usage)
+{
+    switch (usage)
+    {
+        case ResourceUsage::GraphicsSampled: return "graphics-sampled";
+        case ResourceUsage::ComputeSampled: return "compute-sampled";
+        case ResourceUsage::RaytraceSampled: return "raytrace-sampled";
+        case ResourceUsage::StorageRead: return "storage-read";
+        case ResourceUsage::StorageWrite: return "storage-write";
+        case ResourceUsage::StorageReadWrite: return "storage-read-write";
+        case ResourceUsage::ColorAttachment: return "color-attachment";
+        case ResourceUsage::DepthStencilRead: return "depth-stencil-read";
+        case ResourceUsage::DepthStencilWrite: return "depth-stencil-write";
+        case ResourceUsage::TransferSrc: return "transfer-source";
+        case ResourceUsage::TransferDst: return "transfer-destination";
+        case ResourceUsage::None:
+        default: return "none";
+    }
+}
+
+static std::string EscapeJsonString(const std::string& value)
+{
+    std::ostringstream escaped;
+    for (const unsigned char character : value)
+    {
+        switch (character)
+        {
+            case '"': escaped << "\\\""; break;
+            case '\\': escaped << "\\\\"; break;
+            case '\b': escaped << "\\b"; break;
+            case '\f': escaped << "\\f"; break;
+            case '\n': escaped << "\\n"; break;
+            case '\r': escaped << "\\r"; break;
+            case '\t': escaped << "\\t"; break;
+            default:
+                if (character < 0x20)
+                {
+                    constexpr char digits[] = "0123456789abcdef";
+                    escaped << "\\u00" << digits[(character >> 4) & 0x0f]
+                            << digits[character & 0x0f];
+                }
+                else
+                    escaped << character;
+                break;
+        }
+    }
+    return escaped.str();
 }
 
 static ResourceState GetStateFromUsage(ResourceUsage usage, bool isDepth)
@@ -161,12 +220,17 @@ bool RequiresImageMemoryBarrier(const ResourceState& current,
            HasImageWriteAccess(target.access);
 }
 
-RenderGraph::RenderGraph(VulkanContext& context, uint32_t w, uint32_t h)
-    : m_Context(&context), m_Width(w), m_Height(h)
+RenderGraph::RenderGraph(VulkanContext& context, uint32_t w, uint32_t h,
+                         bool enableAliasing)
+    : m_Context(&context), m_Width(w), m_Height(h),
+      m_EnableAliasing(enableAliasing)
 {
 }
 
-RenderGraph::RenderGraph(uint32_t w, uint32_t h) : m_Width(w), m_Height(h) {}
+RenderGraph::RenderGraph(uint32_t w, uint32_t h, bool enableAliasing)
+    : m_Width(w), m_Height(h), m_EnableAliasing(enableAliasing)
+{
+}
 
 RenderGraph::~RenderGraph()
 {
@@ -425,6 +489,12 @@ void RenderGraph::UpdateResourceLayerLifetimes()
 
 void RenderGraph::PlanImageAliases()
 {
+    if (!m_EnableAliasing)
+    {
+        for (auto& resource : m_Resources)
+            resource.aliasOwner = INVALID_RESOURCE;
+        return;
+    }
     struct Group
     {
         RGResourceHandle owner;
@@ -792,6 +862,17 @@ void RenderGraph::BuildBarriers(VkCommandBuffer cmd, RenderGraphPass& pass,
                     aliasDependency.memoryBarrierCount = 1;
                     aliasDependency.pMemoryBarriers = &memoryBarrier;
                     vkCmdPipelineBarrier2(cmd, &aliasDependency);
+                    m_LastBarrierRecords.push_back(
+                        {RenderGraphBarrierKind::AliasingMemory,
+                         passIdx,
+                         req.handle,
+                         aliasState.activeResource,
+                         aliasState.stages,
+                         aliasState.access,
+                         VK_IMAGE_LAYOUT_UNDEFINED,
+                         target.stage,
+                         target.access,
+                         VK_IMAGE_LAYOUT_UNDEFINED});
                 }
 
                 aliasState.activeResource = req.handle;
@@ -812,6 +893,7 @@ void RenderGraph::BuildBarriers(VkCommandBuffer cmd, RenderGraphPass& pass,
 
             if (RequiresImageMemoryBarrier(res.currentState, target))
             {
+                const ResourceState previousState = res.currentState;
                 VkImageMemoryBarrier2 b{
                     VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
                 b.srcStageMask = res.currentState.stage;
@@ -828,6 +910,17 @@ void RenderGraph::BuildBarriers(VkCommandBuffer cmd, RenderGraphPass& pass,
                                                  : VK_IMAGE_ASPECT_COLOR_BIT),
                     0, 1, 0, 1};
                 barriers.push_back(b);
+                m_LastBarrierRecords.push_back(
+                    {RenderGraphBarrierKind::Image,
+                     passIdx,
+                     req.handle,
+                     INVALID_RESOURCE,
+                     previousState.stage,
+                     previousState.access,
+                     previousState.layout,
+                     target.stage,
+                     target.access,
+                     target.layout});
                 res.currentState = target;
             }
         }
@@ -861,7 +954,7 @@ void RenderGraph::InitQueryPool()
         VkQueryPoolCreateInfo poolInfo{
             VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        poolInfo.queryCount = std::max(64u, passCount * 2);
+        poolInfo.queryCount = std::max(64u, passCount * 2 + 2);
 
         VkQueryPool newQueryPool = VK_NULL_HANDLE;
         VK_CHECK(vkCreateQueryPool(m_Context->GetDevice(), &poolInfo, nullptr,
@@ -895,7 +988,8 @@ void RenderGraph::FetchQueryResults()
         !m_StatsReady)
         return;
 
-    uint32_t queryCount = (uint32_t)m_LastPassNames.size() * 2;
+    uint32_t passQueryCount = (uint32_t)m_LastPassNames.size() * 2;
+    uint32_t queryCount = passQueryCount + 2;
     if (queryCount == 0) return;
 
     std::vector<uint64_t> results(queryCount);
@@ -921,12 +1015,20 @@ void RenderGraph::FetchQueryResults()
                                    : 0.0f;
             m_LatestTimings.push_back({m_LastPassNames[i], durationMs});
         }
+        const uint64_t graphStart = results[passQueryCount];
+        const uint64_t graphEnd = results[passQueryCount + 1];
+        m_LatestGraphGPUTimeMS =
+            graphEnd > graphStart
+                ? static_cast<float>(graphEnd - graphStart) * period /
+                      1000000.0f
+                : 0.0f;
         ++m_TimingSampleId;
     }
 }
 
 VkSemaphore RenderGraph::Execute(VkCommandBuffer cmd)
 {
+    m_LastBarrierRecords.clear();
     if (m_PassStack.empty())
     {
         m_LastPassNames.clear();
@@ -947,11 +1049,16 @@ VkSemaphore RenderGraph::Execute(VkCommandBuffer cmd)
     if (m_TimestampQueryPool != VK_NULL_HANDLE)
     {
         vkCmdResetQueryPool(cmd, m_TimestampQueryPool, 0,
-                            static_cast<uint32_t>(m_PassStack.size()) * 2);
+                            static_cast<uint32_t>(m_PassStack.size()) * 2 + 2);
     }
 
     m_LastPassNames.clear();
     for (const auto& pass : m_PassStack) m_LastPassNames.push_back(pass.name);
+
+    const uint32_t graphStartQuery =
+        static_cast<uint32_t>(m_PassStack.size()) * 2;
+    WriteTimestamp(cmd, graphStartQuery,
+                   VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
 
     m_AliasFirstUsePending.assign(m_Resources.size(), false);
     for (RGResourceHandle h = 0; h < m_Resources.size(); ++h)
@@ -1004,6 +1111,8 @@ VkSemaphore RenderGraph::Execute(VkCommandBuffer cmd)
     }
 
     UpdatePersistentResources(cmd);
+    WriteTimestamp(cmd, graphStartQuery + 1,
+                   VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
     // Crucially set this to true AFTER we've recorded all commands.
     // The next frame's Execute() will then try to fetch these results.
@@ -1402,60 +1511,278 @@ RGResourceHandle RenderGraph::GetResourceHandle(const std::string& name)
     return m_ResourceMap.count(name) ? m_ResourceMap[name] : INVALID_RESOURCE;
 }
 
-void RenderGraph::DrawPerformanceStatistics()
+RenderGraphDebugSnapshot RenderGraph::GetDebugSnapshot() const
 {
-    if (m_LatestTimings.empty())
+    RenderGraphDebugSnapshot snapshot;
+    snapshot.width = m_Width;
+    snapshot.height = m_Height;
+    snapshot.aliasingEnabled = m_EnableAliasing;
+    snapshot.layers = m_ParallelLayers;
+    snapshot.barriers = m_LastBarrierRecords;
+
+    std::vector<uint32_t> passLayers(m_PassStack.size(), 0xFFFFFFFF);
+    for (uint32_t layerIndex = 0; layerIndex < m_ParallelLayers.size();
+         ++layerIndex)
     {
-        ImGui::Text("No timing data available. Ensure GPU queries are active.");
-        return;
-    }
-
-    float totalTime = 0.0f;
-    for (const auto& timing : m_LatestTimings) totalTime += timing.durationMS;
-
-    if (ImGui::BeginTable("PassTimings", 3,
-                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                              ImGuiTableFlags_Resizable))
-    {
-        ImGui::TableSetupColumn("Pass Name",
-                                ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("GPU Time (ms)",
-                                ImGuiTableColumnFlags_WidthFixed, 100.0f);
-        ImGui::TableSetupColumn("Ratio (%)", ImGuiTableColumnFlags_WidthFixed,
-                                80.0f);
-        ImGui::TableHeadersRow();
-
-        for (const auto& timing : m_LatestTimings)
+        for (uint32_t passIndex : m_ParallelLayers[layerIndex])
         {
-            float percentage = (totalTime > 0.0f)
-                                   ? (timing.durationMS / totalTime) * 100.0f
-                                   : 0.0f;
-
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::Text("%s", timing.name.c_str());
-
-            ImGui::TableSetColumnIndex(1);
-            ImGui::Text("%.3f ms", timing.durationMS);
-
-            ImGui::TableSetColumnIndex(2);
-            ImGui::Text("%.1f%%", percentage);
+            if (passIndex < passLayers.size())
+                passLayers[passIndex] = layerIndex;
         }
-
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(0);
-        ImGui::TextColored(ImVec4(1, 1, 0, 1), "Total GPU Pipeline Time");
-        ImGui::TableSetColumnIndex(1);
-        ImGui::TextColored(ImVec4(1, 1, 0, 1), "%.3f ms", totalTime);
-        ImGui::TableSetColumnIndex(2);
-        ImGui::TextColored(ImVec4(1, 1, 0, 1), "100.0%%");
-
-        ImGui::EndTable();
     }
+
+    snapshot.passes.reserve(m_PassStack.size());
+    for (uint32_t passIndex = 0; passIndex < m_PassStack.size(); ++passIndex)
+    {
+        const auto& pass = m_PassStack[passIndex];
+        RenderGraphPassDebugInfo debugPass;
+        debugPass.index = passIndex;
+        debugPass.name = pass.name;
+        debugPass.kind = pass.isRaytracing
+                             ? RenderGraphPassKind::RayTracing
+                             : (pass.isCompute ? RenderGraphPassKind::Compute
+                                               : RenderGraphPassKind::Graphics);
+        debugPass.layer = passLayers[passIndex];
+        if (passIndex < m_LatestTimings.size() &&
+            m_LatestTimings[passIndex].name == pass.name)
+            debugPass.gpuDurationMS =
+                m_LatestTimings[passIndex].durationMS;
+        if (passIndex < m_PassDependencies.size())
+            debugPass.dependencies = m_PassDependencies[passIndex];
+
+        auto appendRequests = [](const std::vector<ResourceRequest>& source,
+                                 std::vector<RenderGraphResourceUseDebugInfo>&
+                                     destination)
+        {
+            destination.reserve(source.size());
+            for (const auto& request : source)
+            {
+                destination.push_back({request.handle, request.name,
+                                       request.bindingName, request.usage});
+            }
+        };
+        appendRequests(pass.inputs, debugPass.inputs);
+        appendRequests(pass.outputs, debugPass.outputs);
+        snapshot.passes.push_back(std::move(debugPass));
+    }
+
+    std::unordered_set<RGResourceHandle> aliasOwners;
+    std::unordered_set<VmaAllocation> physicalAllocations;
+    snapshot.resources.reserve(m_Resources.size());
+    for (RGResourceHandle handle = 0; handle < m_Resources.size(); ++handle)
+    {
+        const auto& resource = m_Resources[handle];
+        snapshot.resources.push_back(
+            {handle,
+             resource.name,
+             resource.historyName,
+             resource.desc.width,
+             resource.desc.height,
+             resource.desc.format,
+             resource.desc.usage,
+             resource.desc.flags,
+             resource.firstPass,
+             resource.lastPass,
+             resource.firstLayer,
+             resource.lastLayer,
+             resource.aliasOwner});
+        if (resource.aliasOwner != INVALID_RESOURCE)
+        {
+            aliasOwners.insert(resource.aliasOwner);
+            if (resource.aliasOwner != handle)
+                ++snapshot.savedAllocationCount;
+        }
+        if (resource.image.handle != VK_NULL_HANDLE &&
+            !resource.image.is_external)
+            ++snapshot.physicalImageCount;
+        if (resource.image.allocation != nullptr &&
+            resource.image.owns_allocation &&
+            physicalAllocations.insert(resource.image.allocation).second)
+        {
+            ++snapshot.physicalAllocationCount;
+            if (m_Context)
+            {
+                VmaAllocationInfo allocationInfo{};
+                vmaGetAllocationInfo(m_Context->GetAllocator(),
+                                     resource.image.allocation,
+                                     &allocationInfo);
+                snapshot.physicalAllocationBytes += allocationInfo.size;
+            }
+        }
+    }
+    snapshot.aliasGroupCount = static_cast<uint32_t>(aliasOwners.size());
+    for (const auto& pass : snapshot.passes)
+    {
+        for (const auto& input : pass.inputs)
+        {
+            if (input.handle < snapshot.resources.size())
+                snapshot.resources[input.handle].consumerPasses.push_back(
+                    pass.index);
+        }
+        for (const auto& output : pass.outputs)
+        {
+            if (output.handle < snapshot.resources.size())
+                snapshot.resources[output.handle].producerPasses.push_back(
+                    pass.index);
+        }
+    }
+    return snapshot;
+}
+
+std::string RenderGraph::ExportDebugSnapshotToJson() const
+{
+    const RenderGraphDebugSnapshot snapshot = GetDebugSnapshot();
+    std::ostringstream json;
+    auto writeOptionalIndex = [&](uint32_t value)
+    {
+        if (value == 0xFFFFFFFF)
+            json << "null";
+        else
+            json << value;
+    };
+    auto writeUses = [&](const std::vector<RenderGraphResourceUseDebugInfo>& uses)
+    {
+        json << '[';
+        for (size_t index = 0; index < uses.size(); ++index)
+        {
+            const auto& use = uses[index];
+            if (index > 0) json << ',';
+            json << "{\"handle\":";
+            writeOptionalIndex(use.handle);
+            json << ",\"name\":\"" << EscapeJsonString(use.name)
+                 << "\",\"bindingName\":\""
+                 << EscapeJsonString(use.bindingName) << "\",\"usage\":\""
+                 << ResourceUsageName(use.usage) << "\"}";
+        }
+        json << ']';
+    };
+
+    json << "{\n  \"width\": " << snapshot.width
+         << ",\n  \"height\": " << snapshot.height
+         << ",\n  \"aliasingEnabled\": "
+         << (snapshot.aliasingEnabled ? "true" : "false")
+         << ",\n  \"aliasGroupCount\": " << snapshot.aliasGroupCount
+         << ",\n  \"savedAllocationCount\": "
+         << snapshot.savedAllocationCount
+         << ",\n  \"physicalImageCount\": "
+         << snapshot.physicalImageCount
+         << ",\n  \"physicalAllocationCount\": "
+         << snapshot.physicalAllocationCount
+         << ",\n  \"physicalAllocationBytes\": "
+         << snapshot.physicalAllocationBytes << ",\n  \"layers\": [";
+    for (size_t layerIndex = 0; layerIndex < snapshot.layers.size();
+         ++layerIndex)
+    {
+        if (layerIndex > 0) json << ',';
+        json << '[';
+        for (size_t passIndex = 0;
+             passIndex < snapshot.layers[layerIndex].size(); ++passIndex)
+        {
+            if (passIndex > 0) json << ',';
+            json << snapshot.layers[layerIndex][passIndex];
+        }
+        json << ']';
+    }
+    json << "],\n  \"passes\": [";
+    for (size_t index = 0; index < snapshot.passes.size(); ++index)
+    {
+        const auto& pass = snapshot.passes[index];
+        if (index > 0) json << ',';
+        json << "\n    {\"index\":" << pass.index << ",\"name\":\""
+             << EscapeJsonString(pass.name) << "\",\"kind\":\""
+             << PassKindName(pass.kind) << "\",\"layer\":";
+        writeOptionalIndex(pass.layer);
+        json << ",\"gpuDurationMS\":" << pass.gpuDurationMS;
+        json << ",\"dependencies\":[";
+        for (size_t dependency = 0; dependency < pass.dependencies.size();
+             ++dependency)
+        {
+            if (dependency > 0) json << ',';
+            json << pass.dependencies[dependency];
+        }
+        json << "],\"inputs\":";
+        writeUses(pass.inputs);
+        json << ",\"outputs\":";
+        writeUses(pass.outputs);
+        json << '}';
+    }
+    json << "\n  ],\n  \"resources\": [";
+    for (size_t index = 0; index < snapshot.resources.size(); ++index)
+    {
+        const auto& resource = snapshot.resources[index];
+        if (index > 0) json << ',';
+        json << "\n    {\"handle\":" << resource.handle << ",\"name\":\""
+             << EscapeJsonString(resource.name) << "\",\"historyName\":\""
+             << EscapeJsonString(resource.historyName) << "\",\"width\":"
+             << resource.width << ",\"height\":" << resource.height
+             << ",\"format\":" << static_cast<uint32_t>(resource.format)
+             << ",\"usage\":" << resource.usage << ",\"flags\":"
+             << resource.flags << ",\"firstPass\":";
+        writeOptionalIndex(resource.firstPass);
+        json << ",\"lastPass\":" << resource.lastPass
+             << ",\"firstLayer\":";
+        writeOptionalIndex(resource.firstLayer);
+        json << ",\"lastLayer\":" << resource.lastLayer
+             << ",\"aliasOwner\":";
+        writeOptionalIndex(resource.aliasOwner);
+        json << ",\"producerPasses\":[";
+        for (size_t passIndex = 0;
+             passIndex < resource.producerPasses.size(); ++passIndex)
+        {
+            if (passIndex > 0) json << ',';
+            json << resource.producerPasses[passIndex];
+        }
+        json << "],\"consumerPasses\":[";
+        for (size_t passIndex = 0;
+             passIndex < resource.consumerPasses.size(); ++passIndex)
+        {
+            if (passIndex > 0) json << ',';
+            json << resource.consumerPasses[passIndex];
+        }
+        json << ']';
+        json << '}';
+    }
+    json << "\n  ],\n  \"barriers\": [";
+    for (size_t index = 0; index < snapshot.barriers.size(); ++index)
+    {
+        const auto& barrier = snapshot.barriers[index];
+        if (index > 0) json << ',';
+        json << "\n    {\"kind\":\""
+             << (barrier.kind == RenderGraphBarrierKind::Image
+                     ? "image"
+                     : "aliasing-memory")
+             << "\",\"passIndex\":" << barrier.passIndex
+             << ",\"resource\":";
+        writeOptionalIndex(barrier.resource);
+        json << ",\"previousAliasedResource\":";
+        writeOptionalIndex(barrier.previousAliasedResource);
+        json << ",\"sourceStage\":" << barrier.sourceStage
+             << ",\"sourceAccess\":" << barrier.sourceAccess
+             << ",\"oldLayout\":"
+             << static_cast<uint32_t>(barrier.oldLayout)
+             << ",\"destinationStage\":" << barrier.destinationStage
+             << ",\"destinationAccess\":" << barrier.destinationAccess
+             << ",\"newLayout\":"
+             << static_cast<uint32_t>(barrier.newLayout) << '}';
+    }
+    json << "\n  ]\n}\n";
+    return json.str();
+}
+
+std::string RenderGraph::GetPassTopologyString() const
+{
+    std::ostringstream topology;
+    for (size_t index = 0; index < m_PassStack.size(); ++index)
+    {
+        if (index > 0) topology << '|';
+        topology << m_PassStack[index].name;
+    }
+    return topology.str();
 }
 
 std::string RenderGraph::ExportToMermaid() const
 {
+    const RenderGraphDebugSnapshot snapshot = GetDebugSnapshot();
     std::stringstream ss;
     ss << "graph LR\n";
     ss << "    classDef graphics "
@@ -1476,21 +1803,20 @@ std::string RenderGraph::ExportToMermaid() const
     std::vector<int> readLinks;
     std::vector<int> writeLinks;
 
-    for (const auto& pass : m_PassStack)
+    for (const auto& pass : snapshot.passes)
     {
         std::string shape = "[";
         std::string endShape = "]";
         std::string passNode = "Pass_" + pass.name;
         std::replace(passNode.begin(), passNode.end(), ' ', '_');
 
-        if (pass.isCompute)
+        if (pass.kind == RenderGraphPassKind::Compute)
         {
             shape = "{{";
             endShape = "}}";
             computePasses.push_back(passNode);
         }
-        else if (pass.name.find("RT") != std::string::npos ||
-                 pass.name.find("Ray") != std::string::npos)
+        else if (pass.kind == RenderGraphPassKind::RayTracing)
         {
             shape = "((";
             endShape = "))";
@@ -1507,9 +1833,9 @@ std::string RenderGraph::ExportToMermaid() const
         for (const auto& in : pass.inputs)
         {
             if (in.handle == INVALID_RESOURCE ||
-                in.handle >= m_Resources.size())
+                in.handle >= snapshot.resources.size())
                 continue;
-            std::string resName = m_Resources[in.handle].name;
+            std::string resName = snapshot.resources[in.handle].name;
             std::string resID = "Res_" + resName;
             std::replace(resID.begin(), resID.end(), ' ', '_');
             if (handledResources.find(resID) == handledResources.end())
@@ -1525,9 +1851,9 @@ std::string RenderGraph::ExportToMermaid() const
         for (const auto& out : pass.outputs)
         {
             if (out.handle == INVALID_RESOURCE ||
-                out.handle >= m_Resources.size())
+                out.handle >= snapshot.resources.size())
                 continue;
-            std::string resName = m_Resources[out.handle].name;
+            std::string resName = snapshot.resources[out.handle].name;
             std::string resID = "Res_" + resName;
             std::replace(resID.begin(), resID.end(), ' ', '_');
             if (handledResources.find(resID) == handledResources.end())

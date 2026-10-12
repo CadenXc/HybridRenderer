@@ -28,7 +28,8 @@ class BenchmarkRecorder
 {
 public:
     void Start(uint32_t warmupFrames, uint32_t captureFrames);
-    void SubmitFrame(const std::vector<PassTiming>& timings);
+    void SubmitFrame(const std::vector<PassTiming>& timings,
+                     float graphGpuMS = 0.0f, float cpuFrameMS = 0.0f);
     void Reset();
 
     bool IsRunning() const
@@ -57,6 +58,16 @@ public:
         return m_Statistics;
     }
 
+    const PassTimingStatistics& GetGraphGpuStatistics() const
+    {
+        return m_GraphGpuStatistics;
+    }
+
+    const PassTimingStatistics& GetCpuFrameStatistics() const
+    {
+        return m_CpuFrameStatistics;
+    }
+
 private:
     uint32_t m_WarmupFramesRemaining = 0;
     uint32_t m_TargetCaptureFrames = 0;
@@ -65,5 +76,7 @@ private:
     bool m_Complete = false;
 
     std::unordered_map<std::string, PassTimingStatistics> m_Statistics;
+    PassTimingStatistics m_GraphGpuStatistics;
+    PassTimingStatistics m_CpuFrameStatistics;
 };
 } // namespace Chimera

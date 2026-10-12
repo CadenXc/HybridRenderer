@@ -184,11 +184,13 @@ private:
                                           const EditorCamera* camera,
                                           const Scene* scene);
     void InitializeHybridBenchmarkSmokeTest();
-    void UpdateHybridBenchmarkSmokeTest(Scene* scene, RenderPath* activePath,
+    void UpdateHybridBenchmarkSmokeTest(EditorCamera& camera, Scene* scene,
+                                        RenderPath* activePath,
                                         bool sceneReady, bool sceneFailed,
                                         RenderFlags& renderFlags);
     void FinishHybridBenchmarkSmokeTest(bool passed,
-                                        const std::string& reason);
+                                        const std::string& reason,
+                                        const EditorCamera* camera);
 
 private:
     EditorAutomationOptions m_Options;
@@ -315,6 +317,12 @@ private:
     uint32_t m_HybridBenchmarkStateFrames = 0;
     RenderFlags m_HybridBenchmarkFullFlags = RenderFlags_None;
     RenderFlags m_HybridBenchmarkMinimalFlags = RenderFlags_LightBit;
+    std::string m_HybridBenchmarkFullTopology;
+    std::string m_HybridBenchmarkMinimalTopology;
+    uint32_t m_HybridBenchmarkFullAllocationCount = 0;
+    uint32_t m_HybridBenchmarkMinimalAllocationCount = 0;
+    uint64_t m_HybridBenchmarkFullAllocationBytes = 0;
+    uint64_t m_HybridBenchmarkMinimalAllocationBytes = 0;
 };
 
 } // namespace Chimera

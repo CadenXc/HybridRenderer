@@ -15,6 +15,10 @@ struct BenchmarkCsvMetadata
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t renderFlags = 0;
+    std::string topology;
+    uint32_t renderGraphPhysicalImageCount = 0;
+    uint32_t renderGraphAllocationCount = 0;
+    uint64_t renderGraphAllocationBytes = 0;
 };
 
 struct BenchmarkCsvResult

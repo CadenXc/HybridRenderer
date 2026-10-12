@@ -40,6 +40,88 @@ enum class ResourceUsage
     TransferDst
 };
 
+enum class RenderGraphPassKind
+{
+    Graphics,
+    Compute,
+    RayTracing
+};
+
+enum class RenderGraphBarrierKind
+{
+    Image,
+    AliasingMemory
+};
+
+struct RenderGraphBarrierDebugInfo
+{
+    RenderGraphBarrierKind kind = RenderGraphBarrierKind::Image;
+    uint32_t passIndex = 0;
+    RGResourceHandle resource = INVALID_RESOURCE;
+    RGResourceHandle previousAliasedResource = INVALID_RESOURCE;
+    VkPipelineStageFlags2 sourceStage = VK_PIPELINE_STAGE_2_NONE;
+    VkAccessFlags2 sourceAccess = VK_ACCESS_2_NONE;
+    VkImageLayout oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkPipelineStageFlags2 destinationStage = VK_PIPELINE_STAGE_2_NONE;
+    VkAccessFlags2 destinationAccess = VK_ACCESS_2_NONE;
+    VkImageLayout newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+};
+
+struct RenderGraphResourceUseDebugInfo
+{
+    RGResourceHandle handle = INVALID_RESOURCE;
+    std::string name;
+    std::string bindingName;
+    ResourceUsage usage = ResourceUsage::None;
+};
+
+struct RenderGraphPassDebugInfo
+{
+    uint32_t index = 0;
+    std::string name;
+    RenderGraphPassKind kind = RenderGraphPassKind::Graphics;
+    uint32_t layer = 0xFFFFFFFF;
+    float gpuDurationMS = 0.0f;
+    std::vector<uint32_t> dependencies;
+    std::vector<RenderGraphResourceUseDebugInfo> inputs;
+    std::vector<RenderGraphResourceUseDebugInfo> outputs;
+};
+
+struct RenderGraphResourceDebugInfo
+{
+    RGResourceHandle handle = INVALID_RESOURCE;
+    std::string name;
+    std::string historyName;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageUsageFlags usage = 0;
+    uint32_t flags = 0;
+    uint32_t firstPass = 0xFFFFFFFF;
+    uint32_t lastPass = 0;
+    uint32_t firstLayer = 0xFFFFFFFF;
+    uint32_t lastLayer = 0;
+    RGResourceHandle aliasOwner = INVALID_RESOURCE;
+    std::vector<uint32_t> producerPasses;
+    std::vector<uint32_t> consumerPasses;
+};
+
+struct RenderGraphDebugSnapshot
+{
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool aliasingEnabled = true;
+    uint32_t aliasGroupCount = 0;
+    uint32_t savedAllocationCount = 0;
+    uint32_t physicalImageCount = 0;
+    uint32_t physicalAllocationCount = 0;
+    VkDeviceSize physicalAllocationBytes = 0;
+    std::vector<std::vector<uint32_t>> layers;
+    std::vector<RenderGraphPassDebugInfo> passes;
+    std::vector<RenderGraphResourceDebugInfo> resources;
+    std::vector<RenderGraphBarrierDebugInfo> barriers;
+};
+
 struct ResourceRequest
 {
     RGResourceHandle handle;
@@ -180,6 +262,7 @@ struct RenderGraphPass
 {
     std::string name;
     bool isCompute = false;
+    bool isRaytracing = false;
     uint32_t width = 0;
     uint32_t height = 0;
     std::vector<std::string>

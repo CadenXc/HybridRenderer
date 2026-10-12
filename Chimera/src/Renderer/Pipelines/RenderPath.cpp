@@ -25,7 +25,8 @@ void RenderPath::Init()
     CH_CORE_INFO("RenderPath: Initializing RenderGraph ({0}x{1})...", m_Width,
                  m_Height);
     m_RenderGraph =
-        std::make_unique<RenderGraph>(*m_Context, m_Width, m_Height);
+        std::make_unique<RenderGraph>(*m_Context, m_Width, m_Height,
+                                      m_EnableImageAliasing);
 }
 
 bool RenderPath::MatchesSwapchainExtent() const
@@ -65,7 +66,8 @@ VkSemaphore RenderPath::Render(const RenderFrameInfo& frameInfo)
         PipelineManager::Get().ClearCache();
 
         m_RenderGraph =
-            std::make_unique<RenderGraph>(*m_Context, m_Width, m_Height);
+            std::make_unique<RenderGraph>(*m_Context, m_Width, m_Height,
+                                          m_EnableImageAliasing);
 
         m_BenchmarkRecorder.Reset();
         m_LastConsumedTimingSampleId = 0;
@@ -125,7 +127,10 @@ VkSemaphore RenderPath::Render(const RenderFrameInfo& frameInfo)
 
         if (sampleId != 0 && sampleId != m_LastConsumedTimingSampleId)
         {
-            m_BenchmarkRecorder.SubmitFrame(m_RenderGraph->GetLatestTimings());
+            m_BenchmarkRecorder.SubmitFrame(
+                m_RenderGraph->GetLatestTimings(),
+                m_RenderGraph->GetLatestGraphGPUTimeMS(),
+                frameInfo.cpuFrameTimeMS);
 
             m_LastConsumedTimingSampleId = sampleId;
         }

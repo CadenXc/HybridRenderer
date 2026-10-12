@@ -382,8 +382,8 @@ void EditorAutomationController::UpdateAfterScene(
                               sceneFailed, renderFlags);
     UpdateHybridMultiObjectSmokeTest(camera, scene, activePath, sceneReady,
                                      sceneFailed, renderFlags, displayMode);
-    UpdateHybridBenchmarkSmokeTest(scene, activePath, sceneReady, sceneFailed,
-                                   renderFlags);
+    UpdateHybridBenchmarkSmokeTest(camera, scene, activePath, sceneReady,
+                                   sceneFailed, renderFlags);
 }
 
 void EditorAutomationController::InitializeTaaDisocclusionSmokeTest()
@@ -3178,7 +3178,7 @@ void EditorAutomationController::InitializeHybridBenchmarkSmokeTest()
 }
 
 void EditorAutomationController::FinishHybridBenchmarkSmokeTest(
-    bool passed, const std::string& reason)
+    bool passed, const std::string& reason, const EditorCamera* camera)
 {
     const std::filesystem::path resultPath =
         m_HybridBenchmarkOutputDirectory / "result.txt";
@@ -3195,24 +3195,60 @@ void EditorAutomationController::FinishHybridBenchmarkSmokeTest(
                    << "vendorId=" << properties.vendorID << '\n'
                    << "deviceId=" << properties.deviceID << '\n'
                    << "driverVersion=" << properties.driverVersion << '\n'
+                   << "rayTracingSupported="
+                   << (Application::Get().GetContext()->IsRayTracingSupported()
+                           ? "true"
+                           : "false")
+                   << '\n'
                    << "scene=smoke-test-box-v1\n"
                    << "renderPath=Hybrid\n"
                    << "width=" << extent.width << '\n'
                    << "height=" << extent.height << '\n'
                    << "warmupFrames=60\n"
                    << "captureFrames=180\n"
+                   << "temporalSequence=local-halton-and-gpu-seed-v1\n"
                    << "full.renderFlags="
                    << static_cast<uint32_t>(m_HybridBenchmarkFullFlags) << '\n'
+                   << "full.topology=" << m_HybridBenchmarkFullTopology
+                   << '\n'
+                   << "full.rgVmaAllocations="
+                   << m_HybridBenchmarkFullAllocationCount << '\n'
+                   << "full.rgVmaAllocationBytes="
+                   << m_HybridBenchmarkFullAllocationBytes << '\n'
                    << "full.csv="
                    << (m_HybridBenchmarkOutputDirectory / "full.csv").string()
+                   << '\n'
+                   << "full.renderGraphJson="
+                   << (m_HybridBenchmarkOutputDirectory /
+                       "full-render-graph.json").string()
                    << '\n'
                    << "minimal.renderFlags="
                    << static_cast<uint32_t>(m_HybridBenchmarkMinimalFlags)
                    << '\n'
+                   << "minimal.topology="
+                   << m_HybridBenchmarkMinimalTopology << '\n'
+                   << "minimal.rgVmaAllocations="
+                   << m_HybridBenchmarkMinimalAllocationCount << '\n'
+                   << "minimal.rgVmaAllocationBytes="
+                   << m_HybridBenchmarkMinimalAllocationBytes << '\n'
                    << "minimal.csv="
                    << (m_HybridBenchmarkOutputDirectory / "minimal.csv").string()
                    << '\n'
-                   << "scope=GPU pass timestamps; same Box scene and camera; no CPU frame-time claim\n";
+                   << "minimal.renderGraphJson="
+                   << (m_HybridBenchmarkOutputDirectory /
+                       "minimal-render-graph.json").string()
+                   << '\n'
+                   << "scope=per-pass and RenderGraph GPU timestamps plus CPU-observed frame interval; same Box scene and camera\n";
+        if (camera)
+        {
+            const glm::vec3 focalPoint = camera->GetFocalPoint();
+            resultFile << "camera.focalPoint=" << focalPoint.x << ','
+                       << focalPoint.y << ',' << focalPoint.z << '\n'
+                       << "camera.distance=" << camera->GetDistance() << '\n'
+                       << "camera.pitch=" << camera->GetPitch() << '\n'
+                       << "camera.yaw=" << camera->GetYaw() << '\n'
+                       << "camera.fov=" << camera->GetFOV() << '\n';
+        }
     }
     if (passed)
         CH_CORE_INFO("Hybrid benchmark PASSED: {}", reason);
@@ -3224,8 +3260,8 @@ void EditorAutomationController::FinishHybridBenchmarkSmokeTest(
 }
 
 void EditorAutomationController::UpdateHybridBenchmarkSmokeTest(
-    Scene* scene, RenderPath* activePath, bool sceneReady, bool sceneFailed,
-    RenderFlags& renderFlags)
+    EditorCamera& camera, Scene* scene, RenderPath* activePath,
+    bool sceneReady, bool sceneFailed, RenderFlags& renderFlags)
 {
     if (m_HybridBenchmarkState == HybridBenchmarkState::Disabled ||
         m_HybridBenchmarkState == HybridBenchmarkState::Finished)
@@ -3234,7 +3270,8 @@ void EditorAutomationController::UpdateHybridBenchmarkSmokeTest(
     if (++m_HybridBenchmarkStateFrames > 900 || sceneFailed)
     {
         FinishHybridBenchmarkSmokeTest(
-            false, sceneFailed ? "scene failed to load" : "benchmark timed out");
+            false, sceneFailed ? "scene failed to load" : "benchmark timed out",
+            &camera);
         return;
     }
 
@@ -3251,12 +3288,60 @@ void EditorAutomationController::UpdateHybridBenchmarkSmokeTest(
         metadata.width = activePath->GetRenderGraph().GetWidth();
         metadata.height = activePath->GetRenderGraph().GetHeight();
         metadata.renderFlags = static_cast<uint32_t>(renderFlags);
+        const RenderGraphDebugSnapshot snapshot =
+            activePath->GetRenderGraph().GetDebugSnapshot();
+        metadata.topology =
+            activePath->GetRenderGraph().GetPassTopologyString();
+        metadata.renderGraphPhysicalImageCount = snapshot.physicalImageCount;
+        metadata.renderGraphAllocationCount =
+            snapshot.physicalAllocationCount;
+        metadata.renderGraphAllocationBytes =
+            snapshot.physicalAllocationBytes;
         const BenchmarkCsvResult result = WriteBenchmarkCsv(
             activePath->GetBenchmarkRecorder(), metadata,
             m_HybridBenchmarkOutputDirectory / filename);
         if (!result.success)
+        {
             CH_CORE_ERROR("Hybrid benchmark CSV export failed: {}",
                           result.error);
+            return false;
+        }
+        const bool fullProfile = std::string_view(filename) == "full.csv";
+        const std::filesystem::path graphPath =
+            m_HybridBenchmarkOutputDirectory /
+            (fullProfile ? "full-render-graph.json"
+                         : "minimal-render-graph.json");
+        std::ofstream graphFile(graphPath, std::ios::binary);
+        if (!graphFile)
+        {
+            CH_CORE_ERROR("Hybrid benchmark graph export failed: {}",
+                          graphPath.string());
+            return false;
+        }
+        graphFile << activePath->GetRenderGraph().ExportDebugSnapshotToJson();
+        graphFile.close();
+        if (!graphFile.good())
+        {
+            CH_CORE_ERROR("Hybrid benchmark graph write failed: {}",
+                          graphPath.string());
+            return false;
+        }
+        if (fullProfile)
+        {
+            m_HybridBenchmarkFullTopology = metadata.topology;
+            m_HybridBenchmarkFullAllocationCount =
+                metadata.renderGraphAllocationCount;
+            m_HybridBenchmarkFullAllocationBytes =
+                metadata.renderGraphAllocationBytes;
+        }
+        else
+        {
+            m_HybridBenchmarkMinimalTopology = metadata.topology;
+            m_HybridBenchmarkMinimalAllocationCount =
+                metadata.renderGraphAllocationCount;
+            m_HybridBenchmarkMinimalAllocationBytes =
+                metadata.renderGraphAllocationBytes;
+        }
         return result.success;
     };
 
@@ -3275,8 +3360,8 @@ void EditorAutomationController::UpdateHybridBenchmarkSmokeTest(
                 !activePath->GetBenchmarkRecorder().IsComplete()) return;
             if (!exportCsv("full.csv"))
             {
-                FinishHybridBenchmarkSmokeTest(false,
-                                               "full CSV export failed");
+                FinishHybridBenchmarkSmokeTest(
+                    false, "full CSV or graph export failed", &camera);
                 return;
             }
             renderFlags = m_HybridBenchmarkMinimalFlags;
@@ -3298,12 +3383,13 @@ void EditorAutomationController::UpdateHybridBenchmarkSmokeTest(
                 !activePath->GetBenchmarkRecorder().IsComplete()) return;
             if (!exportCsv("minimal.csv"))
             {
-                FinishHybridBenchmarkSmokeTest(false,
-                                               "minimal CSV export failed");
+                FinishHybridBenchmarkSmokeTest(
+                    false, "minimal CSV or graph export failed", &camera);
                 return;
             }
             FinishHybridBenchmarkSmokeTest(
-                true, "full and minimal Hybrid GPU pass timings captured");
+                true, "full and minimal Hybrid measurements captured",
+                &camera);
             return;
         case HybridBenchmarkState::Disabled:
         case HybridBenchmarkState::Finished:

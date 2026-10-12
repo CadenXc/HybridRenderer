@@ -28,10 +28,10 @@ clone can build and launch without downloading a large external model.
 | Forward path | Implemented | Forward shading, TAA, and post-processing are connected. This is the intended baseline path for correctness work. |
 | Hybrid path | Experimental | G-buffer rasterization feeds ray-traced shadows/AO, reflections, diffuse GI, optional SVGF, composition, and post-processing. |
 | Ray-traced path | Experimental | Depth prepass, ray-traced scene rendering, TAA, and post-processing are connected. Requires the complete RT capability set. |
-| Render Graph | Working prototype | Tracks whole-resource RAW/WAR/WAW dependencies, builds topological execution layers, rejects cycles and invalid resource/descriptor contracts, and supports history resources, barriers, GPU timestamps, and Mermaid export. Subresource and multi-queue scheduling are not modeled. |
+| Render Graph | Working prototype | Tracks whole-resource RAW/WAR/WAW dependencies, builds topological execution layers, rejects cycles and invalid resource/descriptor contracts, supports transient-image aliasing, and exports a runtime Inspector/JSON snapshot containing lifetimes, dependencies, alias groups, and recorded barriers. Subresource and multi-queue scheduling are not modeled. |
 | Scene and assets | Implemented with limitations | Asynchronous model import, glTF/OBJ loading, materials, bindless textures, scene instances, and BLAS/TLAS construction are present. |
 | Editor and diagnostics | Implemented | Runtime path switching, effect toggles, debug views, scene controls, frame statistics, per-pass GPU timing, and capability logging. |
-| Automated tests and CI | Available | Eight CTest executables cover core scheduling, Render Graph invariants, shader ABI, image comparison, resource identity, asset import, camera math, and benchmark recording. Windows CI builds and runs the Release suite without requiring a GPU. |
+| Automated tests and CI | Available | Eight CTest executables cover core scheduling, Render Graph invariants, shader ABI, image comparison, resource identity, asset import, camera math, and benchmark recording. Windows CI builds Release, validates compiled SPIR-V, and runs CTest without requiring a GPU. |
 | Non-RT fallback | Not fully validated | Device creation distinguishes base and ray-tracing capabilities, but the complete experience on non-RT hardware is still under development. |
 
 Recent correctness work has centralized per-frame rendering, fixed swapchain
@@ -183,6 +183,13 @@ The eight test executables exercise CPU-side contracts and shader compilation
 inputs. They do not replace launching `Sandbox` with Vulkan validation enabled
 or comparing deterministic captures on a real GPU.
 
+The editor's `Render Graph Inspector` shows the compiled pass/layer/dependency
+model, logical-resource lifetimes, transient alias groups, VMA allocation
+counts, and the barriers actually recorded during the previous frame. It can
+export the same snapshot as JSON or copy the Mermaid graph. The pass layers are
+logical ordering groups inside one graphics command buffer; they are not
+asynchronous compute submissions.
+
 For a GPU smoke check on Visual Studio 2026 Debug, run from the executable
 directory so assets and shaders resolve correctly:
 
@@ -200,6 +207,12 @@ Hybrid, and Ray Tracing, verifies visible scene pixels in each capture, then
 resizes the window and verifies that the new capture matches the swapchain
 extent. It exercises the installed GPU and driver, but the small Box scene
 does not establish lighting quality or portability to other GPUs.
+
+For an aliasing A/B run, append `--disable-image-aliasing` to the same smoke
+command. With identical scene, camera, flags, and build, compare the generated
+PNG and the Inspector's physical-image/VMA-allocation counts. This switch is a
+validation tool: it changes physical allocation reuse, not logical resources
+or shader inputs.
 
 To exercise Hybrid's SVGF modes on the same GPU, run one of
 `.\Sandbox.exe --svgf-spatial-only-smoke`,
@@ -263,10 +276,12 @@ reflection, GI, and temporal-plus-spatial SVGF, then with only direct light
 enabled. Each profile has 60 GPU-timestamp warm-up samples and 180 captured
 samples. The run writes `full.csv`, `minimal.csv`, and a `result.txt` containing
 the GPU, raw Vulkan driver version, render flags, and capture settings under
-`hybrid-benchmark-results/run-*`. These are per-pass GPU timings, not CPU frame
-times or whole-frame latency. Disabling the RT effect flags currently leaves
-the three RT producer passes in the Hybrid graph; the minimal profile therefore
-measures their residual dispatch cost rather than a no-RT graph.
+`hybrid-benchmark-results/run-*`. Each CSV records per-pass GPU time, the whole
+RenderGraph GPU timestamp interval, CPU-observed frame interval, actual pass
+topology, and RenderGraph VMA allocation count/bytes. The minimal profile uses
+workload-off topology: RT and SVGF passes are removed and neutral clear passes
+provide the resources required by Composition. CPU frame interval includes the
+application loop and is not a pure CPU command-recording measurement.
 
 For temporal-history behavior on the same GPU, run
 `.\Sandbox.exe --taa-disocclusion-smoke` in that executable directory. Its
@@ -303,6 +318,8 @@ The control panel exposes:
 - light, exposure, ambient, IBL, and emissive settings
 - model/HDR discovery, scene hierarchy, and transform editing
 - frame statistics, per-pass GPU timestamps, and Render Graph Mermaid export
+- Render Graph Inspector with dependency, lifetime, alias, barrier, JSON, and
+  VMA allocation diagnostics
 
 Feature toggles are useful for investigation, but not every combination is a
 validated rendering configuration yet.
@@ -311,9 +328,10 @@ The current Hybrid quality baseline uses one RTX 5070 Ti and a small bundled
 two-object fixture. In that setup, SVGF reduces noise on a flat Box face and
 preserves the textured card's broad colors. Reflection edges remain visibly
 soft after filtering; moving-frame captures do not rule out subtle ghosting.
-The Hybrid graph also retains RT producer dispatches when their effect flags
-are disabled, as measured by the paired benchmark. Other GPUs, larger scenes,
-and difficult disocclusions remain unverified.
+RT effect toggles rebuild Hybrid's workload topology: disabled shadow/AO,
+reflection, and GI passes are replaced by neutral clear resources instead of
+leaving hidden ray-tracing dispatches in the benchmark. Other GPUs, genuine
+non-RT hardware, larger scenes, and difficult disocclusions remain unverified.
 
 ## Assets
 
@@ -347,14 +365,31 @@ Each dependency remains subject to its own license.
 
 ## Known Limitations and Roadmap
 
-Near-term priorities are:
+The finite v0.3 foundation is locally implemented: Render Graph decisions can
+be inspected and exported, effect toggles can remove their GPU workloads, and
+fixed-input automation records captures, topology, GPU/CPU timing, and VMA
+allocation metrics. `LIMITED_FOUNDATION_ROADMAP.md` records the implementation
+evidence and its limits.
 
-1. Expand deterministic GPU baselines beyond the embedded Box smoke scene and compare Forward, Hybrid, and Ray Traced output on more than one GPU family.
-2. Define and test history-resource resets across resize, camera cuts, scene changes, and render-path switches.
-3. Validate all TAA/SVGF flag combinations and complete the non-RT fallback experience.
-4. Extend Render Graph synchronization from whole-image tracking to explicit subresource ranges where needed.
-5. Add RenderDoc/Nsight evidence for descriptor, acceleration-structure, and frame-overlap behavior under sustained scene changes.
-6. Establish repeatable performance scenes and publish benchmark results with hardware, driver, resolution, and settings metadata.
+The next development phase is research-driven rather than infrastructure-
+driven. The proposed first vertical slice compares screen-space GTAO with the
+existing ray-traced AO using fixed camera, scene, quality, timing, and artifact
+evidence. Foundation work should resume only when such an experiment exposes a
+concrete shared blocker.
+
+Known boundaries remain:
+
+1. GPU smoke and benchmark evidence currently comes from one RTX 5070 Ti;
+   genuine non-RT hardware and a second GPU family remain unverified.
+2. Render Graph synchronization tracks whole images, not individual mip or
+   array subresources.
+3. Execution layers express dependencies but are submitted through one
+   graphics queue; they are not asynchronous compute scheduling.
+4. The bundled Box is a deterministic fixture, not a representative quality
+   or performance scene. Each research slice must add the smallest scene set
+   needed for its question.
+5. RenderDoc/Nsight captures are still needed before making claims about
+   sustained descriptor, acceleration-structure, or frame-overlap behavior.
 
 The long-term goal is an observable and verifiable Vulkan hybrid renderer:
 one where resource lifetimes, barriers, history, capabilities, and GPU timings

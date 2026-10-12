@@ -74,6 +74,18 @@ public:
         m_NeedsRebuild = true;
     }
 
+    void SetImageAliasingEnabled(bool enabled)
+    {
+        if (m_EnableImageAliasing == enabled) return;
+        m_EnableImageAliasing = enabled;
+        RequestGraphRebuild();
+    }
+
+    bool IsImageAliasingEnabled() const
+    {
+        return m_EnableImageAliasing;
+    }
+
     bool HasUsableHistory(const std::string& name) const
     {
         return MatchesSwapchainExtent() && !m_NeedsRebuild && !m_NeedsResize &&
@@ -101,6 +113,7 @@ protected:
     uint32_t m_Height = 0;
     bool m_NeedsRebuild = true;
     bool m_NeedsResize = false;
+    bool m_EnableImageAliasing = true;
 
 private:
     bool MatchesSwapchainExtent() const;

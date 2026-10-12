@@ -38,5 +38,20 @@ jobs:
       - name: Build
         run: cmake --build --preset vs2022-release --parallel 2
 
+      - name: Validate SPIR-V
+        shell: pwsh
+        run: |
+          $modules = Get-ChildItem build/vs2022/shaders_compiled -Recurse -Filter *.spv
+          if ($modules.Count -eq 0) {
+            throw "No compiled SPIR-V modules were found"
+          }
+          foreach ($module in $modules) {
+            & spirv-val --target-env vulkan1.3 --scalar-block-layout $module.FullName
+            if ($LASTEXITCODE -ne 0) {
+              throw "SPIR-V validation failed: $($module.FullName)"
+            }
+          }
+          Write-Host "Validated $($modules.Count) SPIR-V modules"
+
       - name: Test
         run: ctest --test-dir build/vs2022 -C Release --output-on-failure

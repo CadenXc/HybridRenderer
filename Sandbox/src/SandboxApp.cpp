@@ -36,6 +36,7 @@ Chimera::Application* Chimera::CreateApplication(int argc, char** argv)
     spec.Height = 900;
 
     EditorAutomationOptions automationOptions;
+    bool disableImageAliasing = false;
     for (int argumentIndex = 1; argumentIndex < argc; ++argumentIndex)
     {
         if (std::string_view(argv[argumentIndex]) ==
@@ -101,12 +102,18 @@ Chimera::Application* Chimera::CreateApplication(int argc, char** argv)
         {
             automationOptions.hybridQualitySmokeTest = true;
         }
+        else if (std::string_view(argv[argumentIndex]) ==
+                 "--disable-image-aliasing")
+        {
+            disableImageAliasing = true;
+        }
     }
 
     if (automationOptions.svgfToggleSmokeTest)
         automationOptions.svgfSmokeMode = SvgfSmokeMode::TemporalAndSpatial;
 
     ChimeraApp* app = new ChimeraApp(spec, automationOptions);
+    app->SetImageAliasingEnabled(!disableImageAliasing);
 
     return app;
 }

@@ -44,9 +44,12 @@ void TestWarmupAndCaptureLifecycle()
     Require(recorder.GetStatistics().empty(),
             "warmup timings must not enter statistics");
 
-    recorder.SubmitFrame({{"GBuffer", 1.0f}, {"RTShadow", 2.0f}});
-    recorder.SubmitFrame({{"GBuffer", 3.0f}, {"RTShadow", 4.0f}});
-    recorder.SubmitFrame({{"GBuffer", 2.0f}, {"RTShadow", 6.0f}});
+    recorder.SubmitFrame({{"GBuffer", 1.0f}, {"RTShadow", 2.0f}}, 3.5f,
+                         8.0f);
+    recorder.SubmitFrame({{"GBuffer", 3.0f}, {"RTShadow", 4.0f}}, 7.5f,
+                         10.0f);
+    recorder.SubmitFrame({{"GBuffer", 2.0f}, {"RTShadow", 6.0f}}, 8.5f,
+                         12.0f);
 
     Require(!recorder.IsRunning(),
             "recorder should stop after the target capture count");
@@ -82,6 +85,10 @@ void TestWarmupAndCaptureLifecycle()
     RequireNear(shadow.maxMS, 6.0, "RTShadow maximum is incorrect");
     RequireNear(shadow.GetAverageMS(), 4.0,
                 "RTShadow average is incorrect");
+    RequireNear(recorder.GetGraphGpuStatistics().GetAverageMS(), 6.5,
+                "whole RenderGraph GPU average is incorrect");
+    RequireNear(recorder.GetCpuFrameStatistics().GetAverageMS(), 10.0,
+                "CPU frame interval average is incorrect");
 
     recorder.SubmitFrame({{"GBuffer", 999.0f}});
     Require(gbuffer.sampleCount == 3,
@@ -192,6 +199,10 @@ Chimera::BenchmarkCsvMetadata MakeTestCsvMetadata()
     metadata.width = 1600;
     metadata.height = 900;
     metadata.renderFlags = 1795;
+    metadata.topology = "GBuffer|Composition";
+    metadata.renderGraphPhysicalImageCount = 12;
+    metadata.renderGraphAllocationCount = 7;
+    metadata.renderGraphAllocationBytes = 123456;
     return metadata;
 }
 
@@ -241,7 +252,9 @@ void TestCsvExportIsSortedAndEscaped()
 
     const std::string csv = ReadTextFile(outputPath);
     const std::string metadataPrefix =
-        "\"Test GPU, \"\"Fast\"\"\",Hybrid,smoke-test-box-v1,1600,900,1795,";
+        "\"Test GPU, \"\"Fast\"\"\",Hybrid,smoke-test-box-v1,1600,900,1795,"
+        "GBuffer|Composition,12,7,123456,0.000000,0.000000,0.000000,"
+        "0.000000,0.000000,0.000000,";
     const size_t aPosition = csv.find(
         metadataPrefix +
         "APass,1,1.000000,1.000000,1.000000,1.000000,1.000000,1.000000");
@@ -249,8 +262,11 @@ void TestCsvExportIsSortedAndEscaped()
     const size_t zPosition = csv.find("ZPass,1,3.000000");
 
     Require(csv.starts_with(
-                "gpu,render_path,scene_preset,width,height,render_flags,pass,samples,"
-                "average_ms,p50_ms,p95_ms,min_ms,max_ms,total_ms\n"),
+                "gpu,render_path,scene_preset,width,height,render_flags,topology,"
+                "rg_physical_images,rg_vma_allocations,rg_vma_allocation_bytes,"
+                "graph_gpu_average_ms,graph_gpu_p50_ms,graph_gpu_p95_ms,"
+                "cpu_frame_average_ms,cpu_frame_p50_ms,cpu_frame_p95_ms,"
+                "pass,samples,average_ms,p50_ms,p95_ms,min_ms,max_ms,total_ms\n"),
             "CSV export must contain the expected header");
     Require(CountOccurrences(csv, metadataPrefix) == 3,
             "CSV export must repeat metadata for every pass row");

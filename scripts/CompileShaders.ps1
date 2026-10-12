@@ -1,7 +1,37 @@
+param(
+    [ValidateSet("Debug", "Release")]
+    [string]$Configuration = "Debug",
+    [string]$OutputDir = "",
+    [string]$GlslcPath = ""
+)
+
 $SourceDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\Chimera\shaders"))
-$OutputDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\build\Sandbox\Debug\shaders"))
+if ([string]::IsNullOrWhiteSpace($OutputDir))
+{
+    $OutputDir = Join-Path $PSScriptRoot "..\build\Sandbox\$Configuration\shaders"
+}
+$OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 $BackendDir = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\Chimera\src\Renderer\Backend"))
-$GlslcPath = "D:\Software\Vulkan\Bin\glslc.exe"
+
+if ([string]::IsNullOrWhiteSpace($GlslcPath))
+{
+    $GlslcCommand = Get-Command glslc -ErrorAction SilentlyContinue
+    if ($GlslcCommand)
+    {
+        $GlslcPath = $GlslcCommand.Source
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:VULKAN_SDK))
+    {
+        $GlslcPath = Join-Path $env:VULKAN_SDK "Bin\glslc.exe"
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($GlslcPath) -or
+    -not (Test-Path -LiteralPath $GlslcPath))
+{
+    Write-Host "glslc not found. Add it to PATH, set VULKAN_SDK, or pass -GlslcPath." -ForegroundColor Red
+    exit 1
+}
 
 if (-not (Test-Path $SourceDir))
 {

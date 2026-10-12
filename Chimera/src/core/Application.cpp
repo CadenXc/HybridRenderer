@@ -261,6 +261,7 @@ void Application::Run()
                     frameInfo.commandBuffer = cmd;
                     frameInfo.frameIndex = frameIndex;
                     frameInfo.imageIndex = m_Renderer->GetCurrentImageIndex();
+                    frameInfo.cpuFrameTimeMS = deltaTime * 1000.0f;
 
                     m_RenderPath->Render(frameInfo);
                 }
@@ -443,9 +444,18 @@ void Application::SwitchRenderPath(std::unique_ptr<RenderPath> path)
     m_RenderPath = std::move(path);
     if (m_RenderPath)
     {
+        m_RenderPath->SetImageAliasingEnabled(m_EnableImageAliasing);
         m_RenderPath->SetViewportSize(m_Specification.Width,
                                       m_Specification.Height);
     }
+}
+
+void Application::SetImageAliasingEnabled(bool enabled)
+{
+    if (m_EnableImageAliasing == enabled) return;
+    m_EnableImageAliasing = enabled;
+    if (m_RenderPath)
+        m_RenderPath->SetImageAliasingEnabled(enabled);
 }
 
 void Application::SwitchRenderPath(RenderPathType type)

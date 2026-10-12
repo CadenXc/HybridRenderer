@@ -80,8 +80,9 @@ public:
             const std::string& name, VkFormat format = VK_FORMAT_UNDEFINED);
     };
 
-    RenderGraph(VulkanContext& context, uint32_t w, uint32_t h);
-    RenderGraph(uint32_t w, uint32_t h);
+    RenderGraph(VulkanContext& context, uint32_t w, uint32_t h,
+                bool enableAliasing = true);
+    RenderGraph(uint32_t w, uint32_t h, bool enableAliasing = true);
     ~RenderGraph();
 
         /**
@@ -225,6 +226,7 @@ public:
     {
         auto& pass = m_PassStack.emplace_back();
         pass.name = name;
+        pass.isRaytracing = true;
         pass.width = m_Width;
         pass.height = m_Height;
         auto data = std::make_shared<PassData>();
@@ -264,12 +266,14 @@ public:
     const GraphImage& GetImage(const std::string& name) const;
 
     std::vector<std::string> GetDebuggableResources() const;
+    RenderGraphDebugSnapshot GetDebugSnapshot() const;
+    std::string ExportDebugSnapshotToJson() const;
+    std::string GetPassTopologyString() const;
     const std::vector<PassTiming>& GetLatestTimings() const
     {
         return m_LatestTimings;
     }
 
-    void DrawPerformanceStatistics();
     std::string ExportToMermaid() const;
 
     static std::vector<std::vector<uint32_t>> BuildExecutionLayers(
@@ -295,6 +299,11 @@ public:
     uint64_t GetTimingSampleId() const
     {
         return m_TimingSampleId;
+    }
+
+    float GetLatestGraphGPUTimeMS() const
+    {
+        return m_LatestGraphGPUTimeMS;
     }
 
 private:
@@ -373,8 +382,17 @@ private:
     void ValidateImageAliases();
 
 private:
+    struct AliasAccessState
+    {
+        RGResourceHandle activeResource = INVALID_RESOURCE;
+        VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_NONE;
+        VkAccessFlags2 access = VK_ACCESS_2_NONE;
+        bool valid = false;
+    };
+
     VulkanContext* m_Context = nullptr;
     uint32_t m_Width, m_Height;
+    bool m_EnableAliasing = true;
     std::vector<struct RenderGraphPass> m_PassStack;
     std::vector<PhysicalResource> m_Resources;
     std::unordered_map<std::string, RGResourceHandle> m_ResourceMap;
@@ -382,6 +400,8 @@ private:
     std::unordered_map<VkImage, ResourceState> m_PhysicalImageStates;
     bool m_AliasingInitialized = false;
     std::vector<bool> m_AliasFirstUsePending;
+    std::unordered_map<RGResourceHandle, AliasAccessState>
+        m_AliasAccessStates;
 
     VkCommandPool m_ComputeCommandPool = VK_NULL_HANDLE;
     VkCommandBuffer m_ComputeCommandBuffer = VK_NULL_HANDLE;
@@ -390,8 +410,10 @@ private:
 
     VkQueryPool m_TimestampQueryPool = VK_NULL_HANDLE;
     std::vector<PassTiming> m_LatestTimings;
+    std::vector<RenderGraphBarrierDebugInfo> m_LastBarrierRecords;
     std::vector<std::string> m_LastPassNames;
     uint64_t m_TimingSampleId = 0;
+    float m_LatestGraphGPUTimeMS = 0.0f;
     uint32_t m_PreviousPassCount = 0;
     bool m_StatsReady = false;
 

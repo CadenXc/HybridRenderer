@@ -16,7 +16,9 @@ ClassifyRenderFlagChanges(RenderFlags changedFlags)
 {
     constexpr RenderFlags graphTopologyFlags =
         RenderFlags_TAABit | RenderFlags_SVGFBit |
-        RenderFlags_SVGFTemporalBit | RenderFlags_SVGFSpatialBit;
+        RenderFlags_SVGFTemporalBit | RenderFlags_SVGFSpatialBit |
+        RenderFlags_ShadowBit | RenderFlags_AOBit |
+        RenderFlags_ReflectionBit | RenderFlags_GIBit;
 
     if (changedFlags == RenderFlags_None)
         return RenderSettingsChangeImpact::None;

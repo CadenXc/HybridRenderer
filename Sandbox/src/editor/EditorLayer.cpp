@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -32,13 +33,17 @@ namespace Chimera
 namespace
 {
 constexpr const char* BenchmarkScenePresetName = "smoke-test-box-v1";
+constexpr glm::vec3 BenchmarkCameraFocalPoint{-5.944f, 1.950f, -1.602f};
+constexpr float BenchmarkCameraDistance = 12.426f;
+constexpr float BenchmarkCameraPitch = -0.032f;
+constexpr float BenchmarkCameraYaw = -1.396f;
 
 void ApplyBenchmarkCameraPreset(EditorCamera& camera)
 {
-    camera.SetFocalPoint({-5.944f, 1.950f, -1.602f});
-    camera.SetDistance(12.426f);
-    camera.SetPitch(-0.032f);
-    camera.SetYaw(-1.396f);
+    camera.SetFocalPoint(BenchmarkCameraFocalPoint);
+    camera.SetDistance(BenchmarkCameraDistance);
+    camera.SetPitch(BenchmarkCameraPitch);
+    camera.SetYaw(BenchmarkCameraYaw);
 }
 
 void ApplyBenchmarkLightingPreset(Scene& scene)
@@ -67,6 +72,26 @@ std::filesystem::path MakeBenchmarkCsvPath()
              << milliseconds.count() << ".csv";
 
     return std::filesystem::current_path() / "benchmark-results" /
+           filename.str();
+}
+
+std::filesystem::path MakeRenderGraphDebugPath()
+{
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t timestamp = std::chrono::system_clock::to_time_t(now);
+    const auto milliseconds =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch()) %
+        1000;
+    std::tm localTime{};
+    localtime_s(&localTime, &timestamp);
+
+    std::ostringstream filename;
+    filename << "render-graph-"
+             << std::put_time(&localTime, "%Y%m%d-%H%M%S") << '-'
+             << std::setfill('0') << std::setw(3) << milliseconds.count()
+             << ".json";
+    return std::filesystem::current_path() / "render-graph-debug" /
            filename.str();
 }
 
@@ -1423,6 +1448,17 @@ void EditorLayer::DrawControlPanelContent(RenderPath* activePath)
                             activePath->GetRenderGraph().GetHeight();
                         metadata.renderFlags =
                             static_cast<uint32_t>(m_RenderFlags);
+                        const RenderGraphDebugSnapshot snapshot =
+                            activePath->GetRenderGraph().GetDebugSnapshot();
+                        metadata.topology =
+                            activePath->GetRenderGraph()
+                                .GetPassTopologyString();
+                        metadata.renderGraphPhysicalImageCount =
+                            snapshot.physicalImageCount;
+                        metadata.renderGraphAllocationCount =
+                            snapshot.physicalAllocationCount;
+                        metadata.renderGraphAllocationBytes =
+                            snapshot.physicalAllocationBytes;
 
                         const BenchmarkCsvResult result = WriteBenchmarkCsv(
                             benchmark, metadata, MakeBenchmarkCsvPath());
@@ -1478,15 +1514,352 @@ void EditorLayer::DrawControlPanelContent(RenderPath* activePath)
             ImGui::TreePop();
         }
 
-        // 3. GPU Pass Breakdown
-        if (ImGui::TreeNode("GPU Pass Breakdown"))
+        // 3. Render Graph Inspector
+        if (ImGui::TreeNode("Render Graph Inspector"))
         {
-            if (activePath)
-                activePath->GetRenderGraph().DrawPerformanceStatistics();
+            static std::filesystem::path lastSnapshotPath;
+            static std::string snapshotStatus;
+            static bool snapshotSucceeded = false;
+
+            if (activePath && activePath->HasRenderGraph())
+            {
+                RenderGraph& graph = activePath->GetRenderGraph();
+                const RenderGraphDebugSnapshot snapshot =
+                    graph.GetDebugSnapshot();
+                bool aliasingEnabled = activePath->IsImageAliasingEnabled();
+                if (ImGui::Checkbox("Enable transient image aliasing",
+                                    &aliasingEnabled))
+                    Application::Get().SetImageAliasingEnabled(
+                        aliasingEnabled);
+                ImGui::Text("%u passes, %u resources, %u layers",
+                            static_cast<uint32_t>(snapshot.passes.size()),
+                            static_cast<uint32_t>(snapshot.resources.size()),
+                            static_cast<uint32_t>(snapshot.layers.size()));
+                ImGui::Text("Alias groups: %u | saved allocations: %u",
+                            snapshot.aliasGroupCount,
+                            snapshot.savedAllocationCount);
+                ImGui::Text("Physical images: %u | VMA allocations: %u",
+                            snapshot.physicalImageCount,
+                            snapshot.physicalAllocationCount);
+                ImGui::Text("RenderGraph VMA allocation bytes: %.2f MiB",
+                            static_cast<double>(
+                                snapshot.physicalAllocationBytes) /
+                                (1024.0 * 1024.0));
+
+                if (ImGui::TreeNode("Passes and dependencies"))
+                {
+                    for (const auto& pass : snapshot.passes)
+                    {
+                        const char* kind =
+                            pass.kind == RenderGraphPassKind::Compute
+                                ? "compute"
+                                : pass.kind == RenderGraphPassKind::RayTracing
+                                      ? "ray tracing"
+                                      : "graphics";
+                        ImGui::PushID(static_cast<int>(pass.index));
+                        if (ImGui::TreeNode(
+                                "pass", "[%u] %s (layer %u, %s)", pass.index,
+                                pass.name.c_str(), pass.layer, kind))
+                        {
+                            ImGui::Text("Last GPU duration: %.3f ms",
+                                        pass.gpuDurationMS);
+                            if (pass.dependencies.empty())
+                                ImGui::TextDisabled("Dependencies: none");
+                            else
+                            {
+                                ImGui::TextUnformatted("Dependencies:");
+                                for (uint32_t dependency : pass.dependencies)
+                                {
+                                    const char* dependencyName =
+                                        dependency < snapshot.passes.size()
+                                            ? snapshot.passes[dependency]
+                                                  .name.c_str()
+                                            : "invalid";
+                                    ImGui::BulletText("[%u] %s", dependency,
+                                                      dependencyName);
+                                }
+                            }
+                            ImGui::Text("Inputs: %u | Outputs: %u",
+                                        static_cast<uint32_t>(
+                                            pass.inputs.size()),
+                                        static_cast<uint32_t>(
+                                            pass.outputs.size()));
+                            ImGui::TreePop();
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::TreePop();
+                }
+
+                if (ImGui::TreeNode("Alias groups"))
+                {
+                    if (snapshot.aliasGroupCount == 0)
+                        ImGui::TextDisabled("No transient aliases in this graph.");
+                    else
+                    {
+                        for (const auto& owner : snapshot.resources)
+                        {
+                            if (owner.aliasOwner != owner.handle) continue;
+                            ImGui::PushID(static_cast<int>(owner.handle));
+                            if (ImGui::TreeNode(
+                                    "alias-owner", "Owner [%u] %s",
+                                    owner.handle, owner.name.c_str()))
+                            {
+                                for (const auto& member : snapshot.resources)
+                                {
+                                    if (member.aliasOwner == owner.handle)
+                                        ImGui::BulletText(
+                                            "[%u] %s (layers %u..%u)",
+                                            member.handle,
+                                            member.name.c_str(),
+                                            member.firstLayer,
+                                            member.lastLayer);
+                                }
+                                ImGui::TreePop();
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                    ImGui::TreePop();
+                }
+
+                if (ImGui::TreeNode("Resources and lifetimes"))
+                {
+                    if (ImGui::BeginTable(
+                            "RenderGraphResources", 7,
+                            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                ImGuiTableFlags_Resizable))
+                    {
+                        ImGui::TableSetupColumn("Resource");
+                        ImGui::TableSetupColumn("Extent");
+                        ImGui::TableSetupColumn("Pass range");
+                        ImGui::TableSetupColumn("Layer range");
+                        ImGui::TableSetupColumn("Producers");
+                        ImGui::TableSetupColumn("Consumers");
+                        ImGui::TableSetupColumn("Alias owner");
+                        ImGui::TableHeadersRow();
+                        for (const auto& resource : snapshot.resources)
+                        {
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::Text("[%u] %s", resource.handle,
+                                        resource.name.c_str());
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::Text("%ux%u", resource.width,
+                                        resource.height);
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::Text("%u..%u", resource.firstPass,
+                                        resource.lastPass);
+                            ImGui::TableSetColumnIndex(3);
+                            ImGui::Text("%u..%u", resource.firstLayer,
+                                        resource.lastLayer);
+                            ImGui::TableSetColumnIndex(4);
+                            for (size_t index = 0;
+                                 index < resource.producerPasses.size();
+                                 ++index)
+                            {
+                                if (index > 0) ImGui::SameLine(0.0f, 2.0f);
+                                ImGui::Text("%u",
+                                            resource.producerPasses[index]);
+                            }
+                            ImGui::TableSetColumnIndex(5);
+                            for (size_t index = 0;
+                                 index < resource.consumerPasses.size();
+                                 ++index)
+                            {
+                                if (index > 0) ImGui::SameLine(0.0f, 2.0f);
+                                ImGui::Text("%u",
+                                            resource.consumerPasses[index]);
+                            }
+                            ImGui::TableSetColumnIndex(6);
+                            if (resource.aliasOwner == INVALID_RESOURCE)
+                                ImGui::TextDisabled("private");
+                            else
+                                ImGui::Text("%u", resource.aliasOwner);
+                        }
+                        ImGui::EndTable();
+                    }
+                    ImGui::TreePop();
+                }
+
+                if (ImGui::TreeNode("Last recorded barriers"))
+                {
+                    ImGui::TextDisabled(
+                        "These barriers were recorded during the previous "
+                        "frame, not predicted by Compile().");
+                    if (snapshot.barriers.empty())
+                        ImGui::TextDisabled("No barriers recorded yet.");
+                    else if (ImGui::BeginTable(
+                                 "RenderGraphBarriers", 6,
+                                 ImGuiTableFlags_Borders |
+                                     ImGuiTableFlags_RowBg |
+                                     ImGuiTableFlags_Resizable))
+                    {
+                        ImGui::TableSetupColumn("Kind");
+                        ImGui::TableSetupColumn("Pass");
+                        ImGui::TableSetupColumn("Resource");
+                        ImGui::TableSetupColumn("Stage src -> dst");
+                        ImGui::TableSetupColumn("Access src -> dst");
+                        ImGui::TableSetupColumn("Layout old -> new");
+                        ImGui::TableHeadersRow();
+                        for (const auto& barrier : snapshot.barriers)
+                        {
+                            const char* passName =
+                                barrier.passIndex < snapshot.passes.size()
+                                    ? snapshot.passes[barrier.passIndex]
+                                          .name.c_str()
+                                    : "invalid";
+                            const char* resourceName =
+                                barrier.resource < snapshot.resources.size()
+                                    ? snapshot.resources[barrier.resource]
+                                          .name.c_str()
+                                    : "invalid";
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::TextUnformatted(
+                                barrier.kind == RenderGraphBarrierKind::Image
+                                    ? "image"
+                                    : "alias memory");
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::Text("[%u] %s", barrier.passIndex,
+                                        passName);
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::Text("[%u] %s", barrier.resource,
+                                        resourceName);
+                            if (barrier.previousAliasedResource !=
+                                INVALID_RESOURCE)
+                                ImGui::TextDisabled(
+                                    "after alias %u",
+                                    barrier.previousAliasedResource);
+                            ImGui::TableSetColumnIndex(3);
+                            ImGui::Text(
+                                "0x%llx -> 0x%llx",
+                                static_cast<unsigned long long>(
+                                    barrier.sourceStage),
+                                static_cast<unsigned long long>(
+                                    barrier.destinationStage));
+                            ImGui::TableSetColumnIndex(4);
+                            ImGui::Text(
+                                "0x%llx -> 0x%llx",
+                                static_cast<unsigned long long>(
+                                    barrier.sourceAccess),
+                                static_cast<unsigned long long>(
+                                    barrier.destinationAccess));
+                            ImGui::TableSetColumnIndex(5);
+                            if (barrier.kind ==
+                                RenderGraphBarrierKind::AliasingMemory)
+                                ImGui::TextDisabled("n/a");
+                            else
+                                ImGui::Text(
+                                    "%u -> %u",
+                                    static_cast<uint32_t>(barrier.oldLayout),
+                                    static_cast<uint32_t>(barrier.newLayout));
+                        }
+                        ImGui::EndTable();
+                    }
+                    ImGui::TreePop();
+                }
+
+                if (ImGui::Button("Export Debug Snapshot (JSON)"))
+                {
+                    const std::filesystem::path path =
+                        MakeRenderGraphDebugPath();
+                    std::error_code error;
+                    std::filesystem::create_directories(path.parent_path(),
+                                                        error);
+                    std::ofstream output(path, std::ios::binary);
+                    if (!error && output)
+                    {
+                        output << graph.ExportDebugSnapshotToJson();
+                        output.close();
+                    }
+                    snapshotSucceeded = !error && output.good();
+                    if (snapshotSucceeded)
+                    {
+                        lastSnapshotPath = path;
+                        snapshotStatus = "Saved to: " + path.string();
+                    }
+                    else
+                    {
+                        lastSnapshotPath.clear();
+                        snapshotStatus = error
+                                             ? "Export failed: " +
+                                                   error.message()
+                                             : "Export failed: could not write " +
+                                                   path.string();
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Copy Mermaid"))
+                    ImGui::SetClipboardText(graph.ExportToMermaid().c_str());
+
+                if (!snapshotStatus.empty())
+                {
+                    ImGui::TextColored(snapshotSucceeded
+                                           ? ImVec4(0, 1, 0, 1)
+                                           : ImVec4(1, 0.3f, 0.3f, 1),
+                                       "%s", snapshotStatus.c_str());
+                }
+                if (!lastSnapshotPath.empty() && ImGui::Button("Open JSON"))
+                {
+                    ShellExecuteW(nullptr, L"open", lastSnapshotPath.c_str(),
+                                  nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            }
+            else
+                ImGui::TextDisabled("RenderGraph is not ready.");
             ImGui::TreePop();
         }
 
-        // 4. Export RenderGraph
+        // 4. GPU Pass Breakdown
+        if (ImGui::TreeNode("GPU Pass Breakdown"))
+        {
+            if (activePath)
+            {
+                const RenderGraph& graph = activePath->GetRenderGraph();
+                const auto& timings = graph.GetLatestTimings();
+                if (timings.empty())
+                    ImGui::TextDisabled("No GPU timing data available yet.");
+                else
+                {
+                    float passSumMS = 0.0f;
+                    for (const auto& timing : timings)
+                        passSumMS += timing.durationMS;
+                    ImGui::Text("RenderGraph GPU interval: %.3f ms",
+                                graph.GetLatestGraphGPUTimeMS());
+                    if (ImGui::BeginTable(
+                            "PassTimings", 3,
+                            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                ImGuiTableFlags_Resizable))
+                    {
+                        ImGui::TableSetupColumn("Pass");
+                        ImGui::TableSetupColumn("GPU ms");
+                        ImGui::TableSetupColumn("Share of pass sum");
+                        ImGui::TableHeadersRow();
+                        for (const auto& timing : timings)
+                        {
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::TextUnformatted(timing.name.c_str());
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::Text("%.3f", timing.durationMS);
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::Text("%.1f%%", passSumMS > 0.0f
+                                                       ? timing.durationMS /
+                                                             passSumMS *
+                                                             100.0f
+                                                       : 0.0f);
+                        }
+                        ImGui::EndTable();
+                    }
+                    ImGui::TextDisabled("Sum of pass intervals: %.3f ms",
+                                        passSumMS);
+                }
+            }
+            ImGui::TreePop();
+        }
+
+        // 5. Export RenderGraph
         if (ImGui::Button("Export Render Graph (Mermaid)", ImVec2(-1, 0)) &&
             activePath)
         {

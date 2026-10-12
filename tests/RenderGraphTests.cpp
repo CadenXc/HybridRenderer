@@ -3,6 +3,8 @@
 #include "Renderer/Graph/ResourceNames.h"
 #include "Renderer/Graph/ExecutionContext.h"
 #include "Renderer/Graph/GraphicsExecutionContext.h"
+#include "Renderer/Graph/ComputeExecutionContext.h"
+#include "Renderer/Graph/RaytracingExecutionContext.h"
 #include "Renderer/Backend/PipelineManager.h"
 #include "Renderer/Backend/Shader.h"
 #include "Renderer/Passes/CompositionPass.h"
@@ -89,6 +91,16 @@ void TestRenderFlagChangeClassification()
     Require(ClassifyRenderFlagChanges(Chimera::RenderFlags_SVGFSpatialBit) ==
                 RenderSettingsChangeImpact::GraphRebuild,
             "SVGF topology toggles must rebuild the graph");
+    Require(ClassifyRenderFlagChanges(Chimera::RenderFlags_ShadowBit) ==
+                RenderSettingsChangeImpact::GraphRebuild &&
+                ClassifyRenderFlagChanges(Chimera::RenderFlags_AOBit) ==
+                    RenderSettingsChangeImpact::GraphRebuild &&
+                ClassifyRenderFlagChanges(
+                    Chimera::RenderFlags_ReflectionBit) ==
+                    RenderSettingsChangeImpact::GraphRebuild &&
+                ClassifyRenderFlagChanges(Chimera::RenderFlags_GIBit) ==
+                    RenderSettingsChangeImpact::GraphRebuild,
+            "RT effect toggles must rebuild their workload topology");
 
     Require(ClassifyRenderFlagChanges(Chimera::RenderFlags_TAAHighQualityBit) ==
                 RenderSettingsChangeImpact::HistoryInvalidation,
@@ -304,6 +316,11 @@ void TestEmptyGraphCompilesAndExecutesSafely()
 
     Require(graph.GetTimingSampleId() == 0,
         "empty graph must not publish a GPU timing sample");
+
+    const auto snapshot = graph.GetDebugSnapshot();
+    Require(snapshot.passes.empty() && snapshot.resources.empty() &&
+                snapshot.layers.empty() && snapshot.barriers.empty(),
+            "empty graph debug snapshot must remain empty");
 }
 
 struct EmptyPassData
@@ -344,6 +361,12 @@ void TestTransientImageAliasingUsesExecutionLayers()
     const auto b = graph.GetResourceHandle("AliasB");
     Require(graph.GetAliasOwner(a) == a && graph.GetAliasOwner(b) == a,
             "equal transient images with disjoint execution layers should alias");
+    const auto snapshot = graph.GetDebugSnapshot();
+    Require(snapshot.aliasGroupCount == 1 &&
+                snapshot.savedAllocationCount == 1,
+            "debug snapshot must expose alias allocation savings");
+    Require(snapshot.passes.size() == 4 && snapshot.layers.size() == 4,
+            "debug snapshot must preserve compiled passes and layers");
 
     graph.Reset();
     graph.AddPassRaw<EmptyPassData>(
@@ -357,6 +380,83 @@ void TestTransientImageAliasingUsesExecutionLayers()
     Require(graph.GetAliasOwner(a) == Chimera::INVALID_RESOURCE &&
                 graph.GetAliasOwner(b) == Chimera::INVALID_RESOURCE,
             "a recompiled graph must discard an unsafe alias plan");
+}
+
+void TestRenderGraphDebugSnapshotAndJson()
+{
+    Chimera::RenderGraph graph(640, 360);
+
+    graph.AddGraphicsPass<EmptyPassData>(
+        "Graphics\"Pass",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        { builder.Write("Color").Format(VK_FORMAT_R8G8B8A8_UNORM); },
+        [](const EmptyPassData&, Chimera::GraphicsExecutionContext&) {});
+    graph.AddComputePass<EmptyPassData>(
+        "ComputePass",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        {
+            builder.ReadCompute("Color");
+            builder.WriteStorage("Filtered", VK_FORMAT_R8G8B8A8_UNORM)
+                .SaveAsHistory("FilteredHistory");
+        },
+        [](const EmptyPassData&, Chimera::ComputeExecutionContext&) {});
+    graph.AddRaytracingPass<EmptyPassData>(
+        "RayPass",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        { builder.ReadRaytrace("Filtered"); },
+        [](const EmptyPassData&, Chimera::RaytracingExecutionContext&) {});
+
+    graph.Compile();
+    Chimera::ImageDescription externalDescription{
+        640,
+        360,
+        VK_FORMAT_B8G8R8A8_UNORM,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        VK_SAMPLE_COUNT_1_BIT,
+        static_cast<Chimera::RGResourceFlags>(
+            Chimera::RGResourceFlagBits::External)};
+    graph.SetExternalResource(
+        "Swapchain", reinterpret_cast<VkImage>(1),
+        reinterpret_cast<VkImageView>(2), {}, externalDescription);
+    const auto snapshot = graph.GetDebugSnapshot();
+    Require(snapshot.width == 640 && snapshot.height == 360,
+            "debug snapshot must preserve graph extent");
+    Require(snapshot.passes.size() == 3 && snapshot.resources.size() == 3,
+            "debug snapshot must list every pass and logical resource");
+    Require(snapshot.passes[0].kind == Chimera::RenderGraphPassKind::Graphics &&
+                snapshot.passes[1].kind ==
+                    Chimera::RenderGraphPassKind::Compute &&
+                snapshot.passes[2].kind ==
+                    Chimera::RenderGraphPassKind::RayTracing,
+            "debug snapshot must report pass kinds without name heuristics");
+    Require(snapshot.passes[1].dependencies == std::vector<uint32_t>{0} &&
+                snapshot.passes[2].dependencies ==
+                    std::vector<uint32_t>{1},
+            "debug snapshot must preserve dependency edges");
+    Require(snapshot.resources[1].historyName == "FilteredHistory" &&
+                (snapshot.resources[2].flags &
+                 static_cast<uint32_t>(
+                     Chimera::RGResourceFlagBits::External)) != 0,
+            "debug snapshot must expose history and external resource flags");
+    Require(snapshot.resources[0].producerPasses ==
+                std::vector<uint32_t>{0} &&
+                snapshot.resources[0].consumerPasses ==
+                    std::vector<uint32_t>{1} &&
+                snapshot.resources[1].producerPasses ==
+                    std::vector<uint32_t>{1} &&
+                snapshot.resources[1].consumerPasses ==
+                    std::vector<uint32_t>{2},
+            "debug snapshot must expose resource producers and consumers");
+
+    const std::string json = graph.ExportDebugSnapshotToJson();
+    Require(json.find("Graphics\\\"Pass") != std::string::npos,
+            "debug JSON must escape pass names");
+    Require(json.find("\"kind\":\"ray-tracing\"") !=
+                std::string::npos &&
+                json.find("\"savedAllocationCount\"") !=
+                    std::string::npos &&
+                json.find("\"barriers\": [") != std::string::npos,
+            "debug JSON must expose pass kinds, alias statistics, and barriers");
 }
 
 void TestOverlappingOrPersistentImagesDoNotAlias()
@@ -394,6 +494,37 @@ void TestOverlappingOrPersistentImagesDoNotAlias()
                 persistent.GetAliasOwner(persistent.GetResourceHandle("HistoryB")) ==
                     Chimera::INVALID_RESOURCE,
             "persistent and history images must keep private allocations");
+}
+
+void TestImageAliasingCanBeDisabledForABValidation()
+{
+    Chimera::RenderGraph graph(1280, 720, false);
+    auto execute = [](const EmptyPassData&, Chimera::RenderGraphRegistry&,
+                      VkCommandBuffer) {};
+    graph.AddPassRaw<EmptyPassData>(
+        "WriteA",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        { builder.WriteStorage("DisabledAliasA"); }, execute);
+    graph.AddPassRaw<EmptyPassData>(
+        "ReadAWriteGate",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        {
+            builder.ReadCompute("DisabledAliasA");
+            builder.WriteStorage("DisabledAliasGate");
+        }, execute);
+    graph.AddPassRaw<EmptyPassData>(
+        "ReadGateWriteB",
+        [](EmptyPassData&, Chimera::RenderGraph::PassBuilder& builder)
+        {
+            builder.ReadCompute("DisabledAliasGate");
+            builder.WriteStorage("DisabledAliasB");
+        }, execute);
+    graph.Compile();
+
+    const auto snapshot = graph.GetDebugSnapshot();
+    Require(!snapshot.aliasingEnabled && snapshot.aliasGroupCount == 0 &&
+                snapshot.savedAllocationCount == 0,
+            "disabled aliasing must keep compatible transient images private");
 }
 
 void TestInvalidReadIsRejected()
@@ -1571,8 +1702,14 @@ int main()
         TestTransientImageAliasingUsesExecutionLayers();
         std::cout << "[PASS] disjoint transient images share an allocation\n";
 
+        TestRenderGraphDebugSnapshotAndJson();
+        std::cout << "[PASS] RenderGraph debug snapshot exports stable data\n";
+
         TestOverlappingOrPersistentImagesDoNotAlias();
         std::cout << "[PASS] overlapping and persistent images do not alias\n";
+
+        TestImageAliasingCanBeDisabledForABValidation();
+        std::cout << "[PASS] image aliasing can be disabled for A/B validation\n";
 
         TestMixedDescriptorBindingsAreRejected();
         std::cout << "[PASS] mixed descriptor contracts are rejected\n";

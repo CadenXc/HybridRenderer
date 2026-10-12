@@ -93,8 +93,11 @@ BenchmarkCsvResult WriteBenchmarkCsv(
                   return lhs->name < rhs->name;
               });
 
-    file << "gpu,render_path,scene_preset,width,height,render_flags,pass,samples,"
-            "average_ms,p50_ms,p95_ms,min_ms,max_ms,total_ms\n";
+    file << "gpu,render_path,scene_preset,width,height,render_flags,topology,"
+            "rg_physical_images,rg_vma_allocations,rg_vma_allocation_bytes,"
+            "graph_gpu_average_ms,graph_gpu_p50_ms,graph_gpu_p95_ms,"
+            "cpu_frame_average_ms,cpu_frame_p50_ms,cpu_frame_p95_ms,"
+            "pass,samples,average_ms,p50_ms,p95_ms,min_ms,max_ms,total_ms\n";
     file << std::fixed << std::setprecision(6);
 
     for (const PassTimingStatistics* statistics : sortedStatistics)
@@ -103,6 +106,16 @@ BenchmarkCsvResult WriteBenchmarkCsv(
              << EscapeCsvField(metadata.renderPath) << ','
              << EscapeCsvField(metadata.scenePreset) << ',' << metadata.width
              << ',' << metadata.height << ',' << metadata.renderFlags << ','
+             << EscapeCsvField(metadata.topology) << ','
+             << metadata.renderGraphPhysicalImageCount << ','
+             << metadata.renderGraphAllocationCount << ','
+             << metadata.renderGraphAllocationBytes << ','
+             << recorder.GetGraphGpuStatistics().GetAverageMS() << ','
+             << recorder.GetGraphGpuStatistics().GetP50MS() << ','
+             << recorder.GetGraphGpuStatistics().GetP95MS() << ','
+             << recorder.GetCpuFrameStatistics().GetAverageMS() << ','
+             << recorder.GetCpuFrameStatistics().GetP50MS() << ','
+             << recorder.GetCpuFrameStatistics().GetP95MS() << ','
              << EscapeCsvField(statistics->name) << ','
              << statistics->sampleCount << ','
              << statistics->GetAverageMS() << ',' << statistics->GetP50MS()
