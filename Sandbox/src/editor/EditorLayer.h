@@ -93,6 +93,7 @@ private:
                                 RenderFlags_TAAHighQualityBit;
 
     float m_Exposure = 1.0f;
+    float m_DepthDisplayRange = 10.0f;
     float m_AmbientStrength = 1.0f;
     glm::vec4 m_ClearColor = {0.1f, 0.1f, 0.1f,
                               1.0f}; // [NEW] Global Background Color

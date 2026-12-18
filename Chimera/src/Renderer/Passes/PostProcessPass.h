@@ -11,6 +11,7 @@ namespace Chimera
 struct PostProcessPassData
 {
     RGResourceHandle input;
+    RGResourceHandle depth;
     RGResourceHandle output;
 };
 

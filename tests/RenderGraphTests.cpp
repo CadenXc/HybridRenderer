@@ -8,6 +8,7 @@
 #include "Renderer/Backend/PipelineManager.h"
 #include "Renderer/Backend/Shader.h"
 #include "Renderer/Passes/CompositionPass.h"
+#include "Renderer/Passes/PostProcessPass.h"
 #include "Renderer/Passes/RTShadowPass.h"
 #include "Renderer/Passes/SkyboxPass.h"
 #include "Renderer/Passes/TAAPass.h"
@@ -261,6 +262,28 @@ void TestAttachmentClearIntentIsExplicit()
     output.Clear({0.1f, 0.2f, 0.3f, 1.0f});
     Require(pass.outputs[0].clearRequested,
             "Clear must explicitly mark the attachment for clearing");
+}
+
+void TestPostProcessReadsCurrentDepth()
+{
+    Chimera::RenderGraph graph(1280, 720);
+    Chimera::RenderGraphPass producer;
+    Chimera::RenderGraph::PassBuilder outputs(graph, producer);
+    const Chimera::RGResourceHandle color =
+        outputs.Write("TAAOutput").Format(VK_FORMAT_R16G16B16A16_SFLOAT);
+    const Chimera::RGResourceHandle depth =
+        outputs.Write(Chimera::RS::Depth).Format(VK_FORMAT_D32_SFLOAT);
+
+    Chimera::RenderGraphPass pass;
+    Chimera::RenderGraph::PassBuilder builder(graph, pass);
+    Chimera::PostProcessPassData data{};
+    Chimera::PostProcessPass().Setup(data, builder);
+    Require(pass.inputs.size() == 2 && data.input == color &&
+                pass.inputs[0].bindingName == "inColor",
+            "Postprocess must preserve its color input");
+    Require(data.depth == depth && pass.inputs[1].bindingName == "gDepth" &&
+                pass.inputs[1].usage == Chimera::ResourceUsage::GraphicsSampled,
+            "Depth views must read this frame's depth independently of resolved color");
 }
 
 void TestSkyboxPreservesGeometryAndBindsDepth()
@@ -1692,6 +1715,9 @@ int main()
 
         TestAttachmentClearIntentIsExplicit();
         std::cout << "[PASS] attachment clear intent is explicit\n";
+
+        TestPostProcessReadsCurrentDepth();
+        std::cout << "[PASS] postprocess reads current depth for diagnostics\n";
 
         TestSkyboxPreservesGeometryAndBindsDepth();
         std::cout << "[PASS] Skybox preserves geometry and binds depth\n";

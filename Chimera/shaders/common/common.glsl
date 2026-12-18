@@ -10,7 +10,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 // --- 2. Shared Structures (CPU/GPU) ---
-#include "ShaderCommon.h"
+#include "coordinates.glsl"
 
 // --- 3. Global Resource Bindings (Set 0 & 1) ---
 
@@ -114,18 +114,6 @@ vec3 SampleConeAroundDirection(vec3 direction, float angularRadius, vec2 u)
                      axis * coneSample.z);
 }
 
-vec3 GetWorldPos(float depth, vec2 uv, mat4 invViewProj)
-{
-    vec3 ndc = vec3(uv * 2.0 - 1.0, depth);
-    vec4 worldPosH = invViewProj * vec4(ndc, 1.0);
-    return worldPosH.xyz / worldPosH.w;
-}
-
-vec2 RemoveCameraJitter(vec2 uv)
-{
-    return uv - camera.jitterData.xy * 0.5;
-}
-
 vec2 SampleEquirectangular(vec3 v)
 {
     float phi = atan(v.z, v.x);
@@ -138,8 +126,6 @@ vec2 SampleEquirectangular(vec3 v)
 }
 
 vec4 LocalToWorld(vec3 pos, mat4 transform) { return transform * vec4(pos, 1.0); }
-vec4 WorldToClip(vec4 worldPos) { return camera.proj * camera.view * worldPos; }
-vec4 PrevWorldToClip(vec4 prevWorldPos) { return camera.prevProj * camera.prevView * prevWorldPos; }
 
 float CalculateRayQueryShadow(vec3 origin, vec3 L, float maxDist) 
 {

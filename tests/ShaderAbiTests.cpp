@@ -63,6 +63,9 @@ static_assert(offsetof(GpuInstance, vertexAddress) == 240);
 static_assert(offsetof(GpuInstance, indexAddress) == 248);
 static_assert(offsetof(GpuInstance, prevTransform) == 256);
 static_assert(sizeof(GpuInstance) == 320);
+static_assert(static_cast<uint32_t>(DisplayMode::Depth) == 5);
+static_assert(static_cast<uint32_t>(DisplayMode::LinearDepth) == 13);
+static_assert(static_cast<uint32_t>(DisplayMode::ReprojectionError) == 14);
 static_assert(static_cast<uint32_t>(DisplayMode::TAAHistory) == 12);
 static_assert(RenderFlags_TAAHighQualityBit == (1u << 12));
 static_assert(RenderFlags_ManualOutputSrgbBit == (1u << 13));
@@ -194,8 +197,10 @@ void TestTaaRejectsInconsistentDepthHistory()
         ReadTextFile(shaderRoot / "postprocess/taa.comp");
 
     if (taa.find("uniform sampler2D historyDepth") == std::string::npos ||
+        taa.find("IsBackgroundDepth(currentRawDepth)") == std::string::npos ||
+        taa.find("IsBackgroundDepth(previousRawDepth)") == std::string::npos ||
         taa.find("camera.prevProj * camera.prevView") == std::string::npos ||
-        taa.find("IsDepthHistoryConsistent(unjitteredUV, prevUV, currentDepth)") ==
+        taa.find("IsDepthHistoryConsistent(unjitteredUV, prevUV, currentRawDepth)") ==
             std::string::npos ||
         taa.find("if (!historyAccepted) alpha = 1.0;") == std::string::npos)
     {
@@ -374,7 +379,7 @@ void TestGBufferWorldReconstructionRemovesCameraJitter()
     {
         const std::string source = ReadTextFile(shaderRoot / relativePath);
         if (source.find("RemoveCameraJitter(inUV)") == std::string::npos ||
-            source.find("GetWorldPos(depth, unjitteredUV,") ==
+            source.find("ReconstructWorldPosition(rawDepth, unjitteredUV,") ==
                 std::string::npos)
         {
             throw std::runtime_error(
@@ -382,6 +387,29 @@ void TestGBufferWorldReconstructionRemovesCameraJitter()
                 relativePath.string());
         }
     }
+}
+
+void TestDepthAndSkyReconstruction()
+{
+    const std::filesystem::path root = CHIMERA_SHADER_SOURCE_DIR;
+    const auto coordinates = ReadTextFile(root / "common/coordinates.glsl");
+    if (coordinates.find("rawDepth == 0.0") == std::string::npos ||
+        coordinates.find("mat3(camera.viewInverse)") == std::string::npos)
+        throw std::runtime_error("The sky must use exact clear depth and rotation only");
+
+    for (const char* name : {"postprocess/composition.frag", "postprocess/skybox.frag",
+                             "raytracing/rt_shadow.rgen", "raytracing/reflection.rgen",
+                             "raytracing/diffuse_gi.rgen"})
+    {
+        const auto shader = ReadTextFile(root / name);
+        if (shader.find("texelFetch(gDepth,") == std::string::npos ||
+            shader.find("IsBackgroundDepth(rawDepth)") == std::string::npos)
+            throw std::runtime_error(std::string("Depth classification mismatch: ") + name);
+    }
+
+    for (const char* name : {"postprocess/composition.frag", "postprocess/skybox.frag"})
+        if (ReadTextFile(root / name).find("ReconstructSkyDirection(") == std::string::npos)
+            throw std::runtime_error(std::string("Sky direction mismatch: ") + name);
 }
 
 void TestMaterialOcclusionReachesIndirectLighting()
@@ -463,6 +491,8 @@ int main()
         std::cout << "[PASS] Hybrid shadow visibility matches the composed sun direction\n";
         TestGBufferWorldReconstructionRemovesCameraJitter();
         std::cout << "[PASS] G-Buffer world reconstruction removes camera jitter\n";
+        TestDepthAndSkyReconstruction();
+        std::cout << "[PASS] depth consumers share background and sky conventions\n";
         TestMaterialOcclusionReachesIndirectLighting();
         std::cout << "[PASS] material occlusion reaches indirect lighting\n";
         TestMetallicAndRoughnessTexturesKeepDistinctIdentities();

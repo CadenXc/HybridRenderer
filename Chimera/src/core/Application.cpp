@@ -363,8 +363,8 @@ void Application::UpdateGlobalUBO(uint32_t frameIndex)
 
     // Block 3: postData
     ubo.postData =
-        glm::vec4(m_FrameContext.Exposure, m_FrameContext.AmbientStrength, 0.0f,
-                  (float)m_BlueNoiseTextureIndex);
+        glm::vec4(m_FrameContext.Exposure, m_FrameContext.AmbientStrength,
+                  m_FrameContext.DepthDisplayRange, (float)m_BlueNoiseTextureIndex);
 
     // Block 4: envData
     int skyboxIdx =

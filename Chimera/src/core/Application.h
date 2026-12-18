@@ -38,6 +38,7 @@ struct AppFrameContext
     DisplayMode DisplayMode = DisplayMode::Final;
     RenderFlags RenderFlags = RenderFlags_LightBit;
     float Exposure = 1.0f;
+    float DepthDisplayRange = 10.0f;
     float AmbientStrength = 1.0f;
     glm::vec4 ClearColor = {0.1f, 0.1f, 0.1f, 1.0f};
 

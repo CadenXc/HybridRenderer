@@ -1,5 +1,5 @@
 #version 460
-#include "ShaderCommon.h"
+#include "../common/coordinates.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -50,13 +50,6 @@ ivec2 ClampPixel(ivec2 pixel, ivec2 extent)
     return clamp(pixel, ivec2(0), extent - ivec2(1));
 }
 
-vec3 ReconstructWorldPosition(float depth, vec2 uv)
-{
-    const vec3 ndc = vec3(uv * 2.0 - 1.0, depth);
-    const vec4 worldPosH = camera.viewProjInverse * vec4(ndc, 1.0);
-    return worldPosH.xyz / worldPosH.w;
-}
-
 vec3 SampleHistoryCatmullRom(vec2 uv)
 {
     const vec2 extent = vec2(textureSize(historyColor, 0));
@@ -93,8 +86,8 @@ vec3 SampleHistoryCatmullRom(vec2 uv)
     return result;
 }
 
-bool IsDepthHistoryConsistent(vec2 currentUv, vec2 previousUv,
-                              float currentDepth)
+bool IsDepthHistoryConsistent(vec2 unjitteredUV, vec2 previousUv,
+                              float currentRawDepth)
 {
     if (any(lessThan(previousUv, vec2(0.0))) ||
         any(greaterThan(previousUv, vec2(1.0))))
@@ -105,16 +98,14 @@ bool IsDepthHistoryConsistent(vec2 currentUv, vec2 previousUv,
     const ivec2 historyExtent = textureSize(historyDepth, 0);
     const ivec2 historyPixel =
         ClampPixel(ivec2(previousUv * vec2(historyExtent)), historyExtent);
-    const float previousDepth = texelFetch(historyDepth, historyPixel, 0).r;
+    const float previousRawDepth = texelFetch(historyDepth, historyPixel, 0).r;
 
-    // Reversed-Z clear depth represents the infinitely distant background.
-    if (currentDepth <= 1e-6)
-    {
-        return previousDepth <= 1e-4;
-    }
+    // Reject sky/geometry mismatches before comparing nearby depth values.
+    if (IsBackgroundDepth(currentRawDepth) || IsBackgroundDepth(previousRawDepth))
+        return IsBackgroundDepth(currentRawDepth) && IsBackgroundDepth(previousRawDepth);
 
     const vec3 worldPosition =
-        ReconstructWorldPosition(currentDepth, currentUv);
+        ReconstructWorldPosition(currentRawDepth, unjitteredUV, camera.viewProjInverse);
     const vec4 previousClip =
         camera.prevProj * camera.prevView * vec4(worldPosition, 1.0);
     if (previousClip.w <= 1e-6)
@@ -124,7 +115,7 @@ bool IsDepthHistoryConsistent(vec2 currentUv, vec2 previousUv,
 
     const float expectedPreviousDepth = previousClip.z / previousClip.w;
     const float tolerance = max(1e-4, abs(expectedPreviousDepth) * 0.01);
-    return abs(previousDepth - expectedPreviousDepth) <= tolerance;
+    return abs(previousRawDepth - expectedPreviousDepth) <= tolerance;
 }
 
 // Standard AABB Clipping using ray-box intersection (Reference project style)
@@ -179,14 +170,12 @@ void main()
     }
 
     // 2. Sample Data
-    vec2 curJitter = camera.jitterData.xy * 0.5; // NDC to UV space
-    vec2 preJitter = camera.jitterData.zw * 0.5;
+    vec2 prevJitterUV = camera.jitterData.zw * 0.5;
     vec2 motion = texelFetch(gMotion, closestPixel, 0).xy;
     
-    // Reprojection: current_unjittered_uv - motion = previous_unjittered_uv
-    // previous_jittered_uv = previous_unjittered_uv + preJitter
-    vec2 unjitteredUV = uv - curJitter; 
-    vec2 prevUV = unjitteredUV - motion + preJitter;
+    // Motion stores current minus previous UV, excluding both frames' jitter.
+    vec2 unjitteredUV = RemoveCameraJitter(uv);
+    vec2 prevUV = unjitteredUV - motion + prevJitterUV;
 
     // Current frame sample (at jittered position)
     vec3 currentRGB = texelFetch(curColor, pixel, 0).rgb;
@@ -239,9 +228,9 @@ void main()
     // [ADJUST] Increased floor and sensitivity to kill ghosting
     float alpha = clamp(0.1 + motionLen * 0.1, 0.1, 0.9);
 
-    const float currentDepth = texelFetch(gDepth, pixel, 0).r;
+    const float currentRawDepth = texelFetch(gDepth, pixel, 0).r;
     const bool depthHistoryConsistent =
-        IsDepthHistoryConsistent(unjitteredUV, prevUV, currentDepth);
+        IsDepthHistoryConsistent(unjitteredUV, prevUV, currentRawDepth);
 
     // Safety check: only accumulate if the history bit is explicitly set by the engine.
     const bool historyAvailable =

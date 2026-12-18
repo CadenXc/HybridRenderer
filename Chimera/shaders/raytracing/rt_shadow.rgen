@@ -31,9 +31,9 @@ void main()
     const vec2 inUV = (vec2(gl_LaunchIDEXT.xy) + vec2(0.5)) / vec2(gl_LaunchSizeEXT.xy);
     
     // 2. Early Exit for Background
-    // We fetch depth from the G-Buffer. Depth 0.0 usually represents the skybox/far plane.
-    float depth = texture(gDepth, inUV).r;
-    if (depth == 0.0) 
+    // Match the G-Buffer sample without filtering across silhouettes.
+    float rawDepth = texelFetch(gDepth, ivec2(gl_LaunchIDEXT.xy), 0).r;
+    if (IsBackgroundDepth(rawDepth))
     {
         // For background, we assume full visibility (Shadow=1.0) and no occlusion (AO=1.0).
         // Blue channel is reserved/unused.
@@ -50,7 +50,7 @@ void main()
     // We reconstruct the world position from depth to avoid storing it in the G-Buffer (saving bandwidth).
     vec2 unjitteredUV = RemoveCameraJitter(inUV);
     vec3 worldPos =
-        GetWorldPos(depth, unjitteredUV, camera.viewProjInverse);
+        ReconstructWorldPosition(rawDepth, unjitteredUV, camera.viewProjInverse);
     vec3 worldNormal = normalize(texture(gNormal, inUV).xyz);
 
     // 5. Soft sun-shadow calculation

@@ -10,7 +10,7 @@
  * 1. 从 G-Buffer 读入几何与材质参数。
  * 2. 结合 RT/SVGF 输出的阴影、反射、间接光信号。
  * 3. 执行基于物理的着色（PBR Composition）。
- * 4. 应用 Tone Mapping 和伽马校正输出至 SDR 空间。
+ * 4. 输出线性颜色，供后处理阶段使用。
  */
 
 layout(location = 0) in vec2 inUV;
@@ -32,14 +32,14 @@ layout(set = 2, binding = 9) uniform sampler2D gAO;
 void main() 
 {
     // --- 1. 获取全局参数与深度控制 ---
-    float depth = texture(gDepth, inUV).r;
+    float rawDepth = texelFetch(gDepth, ivec2(gl_FragCoord.xy), 0).r;
     uint displayMode = frameData.z;
     uint renderFlags = frameData.w;
     float ambStr     = postData.y;
     int skyIdx       = int(envData.x);
 
     // 背景处理：天空盒绘制
-    if (depth <= 0.0001) 
+    if (IsBackgroundDepth(rawDepth))
     {
         if (displayMode == DISPLAY_MODE_NORMAL || displayMode == DISPLAY_MODE_MATERIAL) { 
             outFinalColor = vec4(0.15, 0.15, 0.15, 1.0); 
@@ -47,7 +47,7 @@ void main()
         }
         bool hasIBL = (renderFlags & RENDER_FLAG_IBL_BIT) != 0;
         if (skyIdx >= 0 && hasIBL) {
-            vec3 viewDir = normalize((camera.viewInverse * camera.projInverse * vec4(inUV * 2.0 - 1.0, 0.0, 1.0)).xyz);
+            vec3 viewDir = ReconstructSkyDirection(RemoveCameraJitter(inUV));
             outFinalColor = vec4(texture(textureArray[nonuniformEXT(skyIdx)], SampleEquirectangular(viewDir)).rgb, 1.0);
         } else {
             outFinalColor = gpuClearColor;
@@ -103,10 +103,6 @@ void main()
     if (displayMode == DISPLAY_MODE_ALBEDO) { outFinalColor = vec4(baseColor, 1.0); return; }
     if (displayMode == DISPLAY_MODE_NORMAL) { outFinalColor = vec4(worldNormal * 0.5 + 0.5, 1.0); return; }
     if (displayMode == DISPLAY_MODE_MATERIAL) { outFinalColor = vec4(matParams.rgb, 1.0); return; }
-    if (displayMode == DISPLAY_MODE_DEPTH) { 
-        outFinalColor = vec4(vec3(1.0 / (depth * 0.1 + 1.0)), 1.0); 
-        return; 
-    }
     if (displayMode == DISPLAY_MODE_MOTION) { 
         outFinalColor = vec4(vec3(abs(texture(gMotion, inUV).rg) * 10.0, 0.0), 1.0); 
         return; 
@@ -119,7 +115,7 @@ void main()
     // --- 5. 最终物理光照合成 (基于着色模型) ---
     vec2 unjitteredUV = RemoveCameraJitter(inUV);
     vec3 worldPos =
-        GetWorldPos(depth, unjitteredUV, camera.viewProjInverse);
+        ReconstructWorldPosition(rawDepth, unjitteredUV, camera.viewProjInverse);
     vec3 viewDir = normalize(camera.position.xyz - worldPos);
     vec3 lightDir = normalize(-sunLight.direction.xyz);
     vec3 lightIntensity = (renderFlags & RENDER_FLAG_LIGHT_BIT) != 0 ? (sunLight.color.rgb * sunLight.intensity.x) : vec3(0.0);
@@ -142,7 +138,7 @@ void main()
     }
     indirectDiffuse *= clamp(gBufferAO * rtAO, 0.0, 1.0);
 
-    // --- 6. 色调映射与输出 ---
+    // --- 6. 线性颜色输出 ---
     vec3 finalColor = directRadiance + indirectDiffuse + indirectSpecular + emissive; 
 
     // [SAFETY] NaN/Inf 传染病终末检查

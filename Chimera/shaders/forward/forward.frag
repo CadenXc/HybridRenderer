@@ -72,7 +72,6 @@ void main()
     if (displayMode == DISPLAY_MODE_NORMAL)   { outColor = vec4(worldNormal * 0.5 + 0.5, 1.0); return; }
     if (displayMode == DISPLAY_MODE_MATERIAL) { outColor = vec4(mat.Roughness, mat.Metallic, 1.0, 1.0); return; }
     if (displayMode == DISPLAY_MODE_MOTION)   { outColor = vec4(abs(outMotionVector) * 100.0, 0.0, 1.0); return; }
-    if (displayMode == DISPLAY_MODE_DEPTH)    { float depth = gl_FragCoord.z; outColor = vec4(vec3(depth), 1.0); return; }
 
     outColor = vec4(color, mat.Opacity);
 }

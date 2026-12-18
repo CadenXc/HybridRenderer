@@ -465,6 +465,7 @@ void EditorLayer::OnUpdate(Timestep ts)
     context.RenderFlags = m_RenderFlags;
     context.Exposure = m_Exposure;
     context.DisplayMode = m_DisplayMode;
+    context.DepthDisplayRange = m_DepthDisplayRange;
     context.AmbientStrength = m_AmbientStrength;
     context.ClearColor = m_ClearColor;
     context.LightRadius = m_LightRadius;
@@ -718,18 +719,31 @@ void EditorLayer::DrawRenderPathPanel(RenderPath* activePath)
                 Application::Get().SwitchRenderPath(type);
         ImGui::EndCombo();
     }
-    const char* displayModes[] = {"Final Color", "Albedo",   "Normal",
-                                  "Material",    "Motion",   "Depth",
-                                  "Shadow",      "AO",       "Reflection",
-                                  "Diffuse GI",  "Emissive", "SVGF Variance",
-                                  "TAA History"};
+    const char* displayModes[] = {
+        "Final Color", "Albedo", "Normal", "Material", "Motion",
+        "Raw Depth", "Shadow", "AO", "Reflection", "Diffuse GI", "Emissive",
+        "SVGF Variance", "TAA History", "Linear Depth", "Reprojection Error"};
+    static_assert(IM_ARRAYSIZE(displayModes) ==
+                  static_cast<int>(DisplayMode::ReprojectionError) + 1);
     int currentDisplayMode = (int)m_DisplayMode;
     if (ImGui::Combo("Display Mode", &currentDisplayMode, displayModes,
                      IM_ARRAYSIZE(displayModes)))
     {
-        m_DisplayMode = (DisplayMode)currentDisplayMode;
+        m_DisplayMode = static_cast<DisplayMode>(currentDisplayMode);
         if (activePath) activePath->InvalidateHistory();
     }
+    if (m_DisplayMode == DisplayMode::Depth)
+        ImGui::TextWrapped("Reversed-Z: near is white, far and background are black.");
+    else if (m_DisplayMode == DisplayMode::LinearDepth)
+    {
+        ImGui::SliderFloat("White at (units)", &m_DepthDisplayRange,
+                           m_EditorCamera.GetNearClip(), m_EditorCamera.GetFarClip(),
+                           "%.2f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+        ImGui::TextWrapped("Forward distance in scene units. Background is black.");
+    }
+    else if (m_DisplayMode == DisplayMode::ReprojectionError)
+        ImGui::TextWrapped("Same-frame XY error: black at zero, full red at 1 pixel. "
+                           "Magenta marks invalid projections. Background is blue.");
 }
 
 void EditorLayer::DrawFeatureToggles(RenderPath* activePath)

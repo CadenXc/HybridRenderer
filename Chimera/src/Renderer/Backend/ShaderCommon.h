@@ -59,7 +59,9 @@ enum class DisplayMode : uint32_t
     GI = 9,
     Emissive = 10,
     SVGFVariance = 11,
-    TAAHistory = 12
+    TAAHistory = 12,
+    LinearDepth = 13,
+    ReprojectionError = 14
 };
 
 enum RenderFlags_
@@ -103,6 +105,8 @@ typedef uint32_t RenderFlags;
 #define DISPLAY_MODE_EMISSIVE         10
 #define DISPLAY_MODE_SVGF_VARIANCE    11
 #define DISPLAY_MODE_TAA_HISTORY      12
+#define DISPLAY_MODE_LINEAR_DEPTH     13
+#define DISPLAY_MODE_REPROJECTION_ERROR 14
 
 #define RENDER_FLAG_LIGHT_BIT         (1 << 0)
 #define RENDER_FLAG_SHADOW_BIT        (1 << 1)
@@ -235,7 +239,7 @@ struct UniformBufferObject
     vec4 displayData; // x: width, y: height, z: 1/width, w: 1/height
     uvec4 frameData; // x: frame-in-flight index, y: temporal/random sample index,
                      // z: displayMode, w: renderFlags
-    vec4 postData; // x: exposure, y: ambientStrength, zw: blueNoiseTextureIndex
+    vec4 postData; // x: exposure, y: ambientStrength, z: depth display range, w: blue noise index
     vec4 envData; // x: skyboxTextureIndex, y: lightCount, zw: padding
     vec4 svgfAlpha; // x: alphaColor, y: alphaMoments, zw: padding
     vec4 svgfPhi; // x: phiColor, y: phiNormal, z: phiDepth, w: padding

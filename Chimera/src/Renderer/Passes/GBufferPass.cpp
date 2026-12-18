@@ -50,11 +50,11 @@ void GBufferPass::Setup(PassData& data, RenderGraph::PassBuilder& builder)
                         .Format(VK_FORMAT_R16G16B16A16_SFLOAT)
                         .Clear(clearZero);
 
-    // Write to Depth, establishing dependency on Prepass which already wrote to
-    // it.
+    // Hybrid starts with the G-Buffer pass and owns the initial depth clear.
     data.depth = builder.Write(RS::Depth)
                      .Format(VK_FORMAT_D32_SFLOAT)
-                     .SaveAsHistory(RS::Depth); // Reuse from Prepass
+                     .ClearDepthStencil(CH_DEPTH_CLEAR_VALUE)
+                     .SaveAsHistory(RS::Depth);
 }
 
 void GBufferPass::Execute(const PassData& data, RenderGraphRegistry& reg,

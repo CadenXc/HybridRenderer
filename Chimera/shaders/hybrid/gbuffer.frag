@@ -16,12 +16,6 @@ layout(location = 3) out uint outObjectID;
 layout(location = 4) out vec4 outMotion; 
 layout(location = 5) out vec4 outEmissive;
 
-float LinearizeDepth(float d) 
-{
-    vec4 target = camera.projInverse * vec4(0.0, 0.0, d, 1.0);
-    return abs(target.z / target.w);
-}
-
 void main() 
 {
     // 获取基础材质和实例数据

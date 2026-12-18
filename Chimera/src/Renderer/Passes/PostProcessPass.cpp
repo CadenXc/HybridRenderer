@@ -14,6 +14,8 @@ PostProcessPass::PostProcessPass(const std::string& inputName)
 void PostProcessPass::Setup(PassData& data, RenderGraph::PassBuilder& builder)
 {
     data.input = builder.Read(m_InputName, "inColor");
+    // Diagnostics inspect the current depth directly, independent of TAA color.
+    data.depth = builder.Read(RS::Depth, "gDepth");
     data.output = builder.Write(RS::RENDER_OUTPUT);
 }
 
