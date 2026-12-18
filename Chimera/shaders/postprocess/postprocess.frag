@@ -41,7 +41,7 @@ vec3 DepthDebugColor(uint mode, ivec2 pixel)
     if (mode == DISPLAY_MODE_LINEAR_DEPTH)
         return vec3(clamp(LinearizeDepth(rawDepth) / postData.z, 0.0, 1.0));
 
-    // Compare in the same unjittered coordinate system, in pixels of the depth image.
+    // Reconstruct from the depth texel center using the unjittered camera matrices.
     vec2 extent = vec2(textureSize(gDepth, 0));
     vec2 unjitteredUV = RemoveCameraJitter((vec2(pixel) + 0.5) / extent);
     vec3 worldPos = ReconstructWorldPosition(rawDepth, unjitteredUV, camera.viewProjInverse);
@@ -49,8 +49,12 @@ vec3 DepthDebugColor(uint mode, ivec2 pixel)
     if (clip.w <= 0.0 || any(isnan(clip)) || any(isinf(clip)))
         return vec3(1.0, 0.0, 1.0);
 
-    vec2 errorNdc = clip.xy / clip.w - (unjitteredUV * 2.0 - 1.0);
-    float errorPixels = length(errorNdc * (0.5 * extent));
+    // Restore the vertex shader's NDC jitter before comparing raster positions.
+    vec2 jitteredNdc = clip.xy / clip.w + camera.jitterData.xy;
+    vec2 projectedUV = jitteredNdc * 0.5 + 0.5;
+    vec2 projectedPixel = projectedUV * extent;
+    // Use the rasterizer's pixel center so a wrong reconstruction UV cannot cancel out.
+    float errorPixels = length(projectedPixel - gl_FragCoord.xy);
     return vec3(min(errorPixels, 1.0), 0.0, 0.0);
 }
 
