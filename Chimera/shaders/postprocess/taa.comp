@@ -52,9 +52,9 @@ ivec2 ClampPixel(ivec2 pixel, ivec2 extent)
 
 vec3 ReconstructWorldPosition(float depth, vec2 uv)
 {
-    const vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
-    const vec4 world = camera.viewProjInverse * clip;
-    return world.xyz / world.w;
+    const vec3 ndc = vec3(uv * 2.0 - 1.0, depth);
+    const vec4 worldPosH = camera.viewProjInverse * vec4(ndc, 1.0);
+    return worldPosH.xyz / worldPosH.w;
 }
 
 vec3 SampleHistoryCatmullRom(vec2 uv)

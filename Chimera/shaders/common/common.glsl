@@ -116,9 +116,9 @@ vec3 SampleConeAroundDirection(vec3 direction, float angularRadius, vec2 u)
 
 vec3 GetWorldPos(float depth, vec2 uv, mat4 invViewProj)
 {
-    vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
-    vec4 world = invViewProj * clip;
-    return world.xyz / world.w;
+    vec3 ndc = vec3(uv * 2.0 - 1.0, depth);
+    vec4 worldPosH = invViewProj * vec4(ndc, 1.0);
+    return worldPosH.xyz / worldPosH.w;
 }
 
 vec2 RemoveCameraJitter(vec2 uv)
